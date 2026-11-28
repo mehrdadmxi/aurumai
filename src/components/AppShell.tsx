@@ -75,9 +75,15 @@ export function AppShell({
           <button
             type="button"
             onClick={() => handleNav('home')}
-            className="text-xl font-bold tracking-tight aurum-gold-gradient-text font-display-serif whitespace-nowrap shrink-0"
+            className="inline-flex items-center gap-2.5 text-xl font-bold tracking-tight aurum-gold-gradient-text font-display-serif whitespace-nowrap shrink-0"
           >
-            {t.brand}
+            <img
+              src="/aurum-logo-120.png"
+              alt="Aurum AI"
+              referrerPolicy="no-referrer"
+              className="w-7 h-7 rounded-md border border-[#D4AF37]/35 object-cover shrink-0"
+            />
+            <span>{t.brand}</span>
           </button>
         </div>
 
@@ -103,10 +109,19 @@ export function AppShell({
           })}
         </nav>
 
-        <div className="p-4 border-t border-[#D4AF37]/15 text-xs text-[#9A9891] space-y-2">
+        <div className="p-4 border-t border-[#D4AF37]/15 text-xs text-[#9A9891] space-y-2.5">
           <div className="flex items-center justify-between">
             <span>{t.dashboard.planStatus}</span>
             <span className="font-mono-num font-semibold text-[#F3E5AB]">{tier}</span>
+          </div>
+          <div className="flex items-center gap-3 text-[11px] text-[#9A9891]/80">
+            <a href="/privacy" className="hover:text-[#F3E5AB] transition-colors">
+              {language === 'fa' ? 'حریم خصوصی' : 'Privacy'}
+            </a>
+            <span aria-hidden="true">·</span>
+            <a href="/terms" className="hover:text-[#F3E5AB] transition-colors">
+              {language === 'fa' ? 'شرایط استفاده' : 'Terms'}
+            </a>
           </div>
         </div>
       </aside>

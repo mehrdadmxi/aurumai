@@ -6,38 +6,22 @@ import { getT } from '../i18n/translations.ts';
 
 interface AdminPageProps {
   language: Language;
+  sessionToken: string;
+  onSessionTokenChange: (token: string) => void;
   onSubscriptionChanged: () => void;
 }
 
 type AdminTab = 'overview' | 'users' | 'apis' | 'analyses' | 'config';
 
-const ADMIN_TOKEN_STORAGE_KEY = 'aurum_admin_session_token';
-
-function readStoredAdminToken(): string {
-  try {
-    return window.sessionStorage.getItem(ADMIN_TOKEN_STORAGE_KEY) || '';
-  } catch {
-    return '';
-  }
-}
-
-function saveStoredAdminToken(token: string | null) {
-  try {
-    if (token) {
-      window.sessionStorage.setItem(ADMIN_TOKEN_STORAGE_KEY, token);
-    } else {
-      window.sessionStorage.removeItem(ADMIN_TOKEN_STORAGE_KEY);
-    }
-  } catch {
-    // ignore storage failures
-  }
-}
-
-export function AdminPage({ language, onSubscriptionChanged }: AdminPageProps) {
+export function AdminPage({
+  language,
+  sessionToken,
+  onSessionTokenChange,
+  onSubscriptionChanged,
+}: AdminPageProps) {
   const t = getT(language).admin;
   const [tab, setTab] = useState<AdminTab>('overview');
   const [overview, setOverview] = useState<AdminOverviewPayload | null>(null);
-  const [sessionToken, setSessionToken] = useState<string>(() => readStoredAdminToken());
 
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
@@ -55,13 +39,12 @@ export function AdminPage({ language, onSubscriptionChanged }: AdminPageProps) {
   const [vipOverride, setVipOverride] = useState(false);
 
   const lockPanel = useCallback(() => {
-    saveStoredAdminToken(null);
-    setSessionToken('');
+    onSessionTokenChange('');
     setOverview(null);
     setPassword('');
     setStatusMsg(null);
     setErrorMsg(null);
-  }, []);
+  }, [onSessionTokenChange]);
 
   const buildHeaders = useCallback(
     (tokenOverride?: string): Record<string, string> => {
@@ -150,8 +133,7 @@ export function AdminPage({ language, onSubscriptionChanged }: AdminPageProps) {
         setAuthError(t.invalidCredentials);
         return;
       }
-      saveStoredAdminToken(data.token);
-      setSessionToken(data.token);
+      onSessionTokenChange(data.token);
       setPassword('');
       await loadOverview(data.token);
     } catch {

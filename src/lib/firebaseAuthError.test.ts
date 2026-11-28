@@ -6,9 +6,9 @@ test('formatFirebaseAuthError includes hostname for auth/unauthorized-domain', (
   const fa = formatFirebaseAuthError(
     { code: 'auth/unauthorized-domain', message: 'Firebase: Error (auth/unauthorized-domain).' },
     'fa',
-    'aurumai-73x.pages.dev'
+    'ais-pre-tdyg6gbbsm7yopjpaayum3-67146333470.europe-west2.run.app'
   );
-  assert.match(fa, /aurumai-73x\.pages\.dev/);
+  assert.match(fa, /ais-pre-tdyg6gbbsm7yopjpaayum3-67146333470\.europe-west2\.run\.app/);
   assert.match(fa, /auth\/unauthorized-domain/);
 
   const en = formatFirebaseAuthError(
@@ -64,23 +64,24 @@ test('formatFirebaseAuthError preserves unknown error code in fallback message',
 });
 
 test('formatFirebaseAuthError formats redirect_uri_mismatch with exact /__/auth/handler URI', () => {
+  const host = 'ais-pre-tdyg6gbbsm7yopjpaayum3-67146333470.europe-west2.run.app';
   const fa = formatFirebaseAuthError(
     new Error('Error 400: redirect_uri_mismatch'),
     'fa',
-    'aurumai-73x.pages.dev',
-    'aurumai-73x.pages.dev'
+    host,
+    host
   );
-  assert.match(fa, /https:\/\/aurumai-73x\.pages\.dev\/__\/auth\/handler/);
+  assert.match(fa, /https:\/\/ais-pre-tdyg6gbbsm7yopjpaayum3-67146333470\.europe-west2\.run\.app\/__\/auth\/handler/);
   assert.match(fa, /redirect_uri_mismatch/);
 
   const en = formatFirebaseAuthError(
     'redirect_uri_mismatch',
     'en',
-    'aurumai-73x.pages.dev',
-    'aurumai-73x.pages.dev'
+    host,
+    host
   );
-  assert.match(en, /https:\/\/aurumai-73x\.pages\.dev\/__\/auth\/handler/);
-  assert.match(en, /https:\/\/aurumai-73x\.pages\.dev/);
+  assert.match(en, /https:\/\/ais-pre-tdyg6gbbsm7yopjpaayum3-67146333470\.europe-west2\.run\.app\/__\/auth\/handler/);
+  assert.match(en, /https:\/\/ais-pre-tdyg6gbbsm7yopjpaayum3-67146333470\.europe-west2\.run\.app/);
 });
 
 test('formatFirebaseAuthError guides embedded frame errors to open in a new tab', () => {
@@ -97,6 +98,26 @@ test('formatFirebaseAuthError guides embedded frame errors to open in a new tab'
   );
   assert.match(en, /auth\/operation-not-supported-in-this-environment/);
   assert.match(en, /new tab/i);
+});
+
+test('formatFirebaseAuthError explains auth/unverified-email clearly', () => {
+  const fa = formatFirebaseAuthError({ code: 'auth/unverified-email' }, 'fa');
+  assert.match(fa, /auth\/unverified-email/);
+  assert.match(fa, /Cloud Firestore/);
+
+  const en = formatFirebaseAuthError({ code: 'auth/unverified-email' }, 'en');
+  assert.match(en, /auth\/unverified-email/);
+  assert.match(en, /verified email/i);
+});
+
+test('formatFirebaseAuthError explains access_denied and org_internal for OAuth publishing', () => {
+  const deniedFa = formatFirebaseAuthError(new Error('Error 403: access_denied'), 'fa');
+  assert.match(deniedFa, /access_denied/);
+  assert.match(deniedFa, /Publish app/);
+
+  const internalEn = formatFirebaseAuthError('org_internal', 'en');
+  assert.match(internalEn, /org_internal/);
+  assert.match(internalEn, /Publish app/);
 });
 
 

@@ -249,7 +249,7 @@ export interface AppUser {
 }
 
 export interface ApiHealthSummary {
-  name: 'GoldAPI' | 'Apify' | 'Gemini' | 'NewsAPI';
+  name: 'GoldAPI' | 'Apify' | 'Gemini' | 'GPT' | 'NewsAPI';
   configured: boolean;
   maskedKey: string;
   status: ApiConnectionStatus;

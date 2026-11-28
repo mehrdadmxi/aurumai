@@ -15,6 +15,7 @@ import {
   ensureUserProfile,
   type FirebaseUser,
   getGmailAccessToken,
+  isSameOriginAuthProxyActive,
   resolvedFirebaseAuthDomain,
   resolvePendingGoogleRedirect,
   saveAnalysisToFirestore,
@@ -24,6 +25,7 @@ import {
   updateUserLanguagePreference,
 } from './lib/firebase.ts';
 import { formatFirebaseAuthError } from './lib/firebaseAuthError.ts';
+import { extractErrorDiagnostics } from './lib/retry.ts';
 import { formatReportAsText } from './lib/reportFormatter.ts';
 import {
   deleteReportFromLocalHistory,
@@ -68,6 +70,7 @@ export default function App() {
   const [authError, setAuthError] = useState<string | null>(null);
   const [gmailToken, setGmailToken] = useState<string | null>(() => getGmailAccessToken());
   const [gmailPrefill, setGmailPrefill] = useState<GmailComposeDraftPrefill | null>(null);
+  const [adminToken, setAdminToken] = useState<string>('');
 
   const [tier, setTier] = useState<SubscriptionTier>('FREE');
   const [usedToday, setUsedToday] = useState(0);
@@ -96,71 +99,183 @@ export default function App() {
 
   const [cloudProfileSynced, setCloudProfileSynced] = useState(false);
 
-  const syncFirebaseUser = useCallback(async (fbUser: FirebaseUser): Promise<AppUser> => {
-    const existingSync = syncInFlightRef.current;
-    if (existingSync && existingSync.uid === fbUser.uid) {
-      return existingSync.promise;
-    }
+  const logAuthDiagnostic = useCallback(
+    (params: {
+      phase: 'syncFirebaseUser' | 'resolvePendingGoogleRedirect';
+      error: unknown;
+      fbUser?: FirebaseUser | null;
+      elapsedMs?: number;
+      hadPendingRedirect?: boolean;
+      returnPage?: 'profile' | 'gmail' | null;
+    }) => {
+      const diag = extractErrorDiagnostics(params.error);
+      let firestoreOperation: string | null = null;
+      let firestorePath: string | null = null;
+      if (diag.message.startsWith('{')) {
+        try {
+          const parsed = JSON.parse(diag.message) as {
+            operationType?: unknown;
+            path?: unknown;
+          };
+          if (typeof parsed.operationType === 'string') firestoreOperation = parsed.operationType;
+          if (typeof parsed.path === 'string') firestorePath = parsed.path;
+        } catch {
+          // Ignore non-JSON error messages
+        }
+      }
 
-    const promise = ensureUserProfile(fbUser, languageRef.current)
-      .then((appUser) => {
-        if (mountedRef.current) {
-          setUser(appUser);
-          setCloudProfileSynced(true);
-          setAuthError(null);
-          setAuthReady(true);
+      const customDataRaw =
+        params.error && typeof params.error === 'object'
+          ? (params.error as { customData?: Record<string, unknown> }).customData
+          : undefined;
+      const customDataSummary = customDataRaw
+        ? {
+            appName: typeof customDataRaw.appName === 'string' ? customDataRaw.appName : undefined,
+            operation:
+              typeof customDataRaw._tokenResponse === 'object' ? 'token-exchange' : undefined,
+          }
+        : undefined;
+
+      const isEmbeddedFrame = (() => {
+        if (typeof window === 'undefined') return false;
+        try {
+          return window.self !== window.top;
+        } catch {
+          return true;
         }
-        return appUser;
-      })
-      .catch((err) => {
-        const hostname = typeof window !== 'undefined' ? window.location.hostname : undefined;
-        const formatted = formatFirebaseAuthError(
-          err,
-          languageRef.current,
-          hostname,
-          resolvedFirebaseAuthDomain
-        );
-        const fallbackUser = buildFallbackAppUser(fbUser, languageRef.current);
-        if (mountedRef.current) {
-          setUser(fallbackUser);
-          setCloudProfileSynced(false);
-          setAuthError(formatted);
-          setAuthReady(true);
-        }
-        return fallbackUser;
-      })
-      .finally(() => {
-        if (syncInFlightRef.current?.promise === promise) {
-          syncInFlightRef.current = null;
-        }
+      })();
+
+      console.error('[auth-diagnostic]', {
+        phase: params.phase,
+        errorCode: diag.code,
+        errorName: diag.name,
+        httpStatus: diag.status,
+        rawMessage: diag.message,
+        firestoreOperation,
+        firestorePath,
+        uid: params.fbUser?.uid ?? null,
+        emailVerified: params.fbUser ? Boolean(params.fbUser.emailVerified) : null,
+        providerIds: params.fbUser?.providerData?.map((p) => p.providerId) ?? [],
+        elapsedMs: params.elapsedMs ?? null,
+        hadPendingRedirect: params.hadPendingRedirect ?? null,
+        returnPage: params.returnPage ?? null,
+        hostname: typeof window !== 'undefined' ? window.location.hostname : null,
+        authDomain: resolvedFirebaseAuthDomain,
+        sameOriginProxyActive: isSameOriginAuthProxyActive,
+        online: typeof navigator !== 'undefined' ? navigator.onLine : null,
+        isEmbeddedFrame,
+        ...(customDataSummary ? { customData: customDataSummary } : {}),
+        networkHint:
+          diag.code === 'auth/network-request-failed'
+            ? isSameOriginAuthProxyActive
+              ? 'Request routed via same-origin /__/auth|/idtk|/stkn proxy; inspect Network tab for failed /__/* fetch or VPN/firewall interruption.'
+              : 'Request routed directly to Firebase/Google Auth hosts; verify reachability of *.firebaseapp.com and identitytoolkit.googleapis.com.'
+            : null,
       });
+    },
+    []
+  );
 
-    syncInFlightRef.current = { uid: fbUser.uid, promise };
-    return promise;
-  }, []);
+  const syncFirebaseUser = useCallback(
+    async (fbUser: FirebaseUser): Promise<AppUser> => {
+      const existingSync = syncInFlightRef.current;
+      if (existingSync && existingSync.uid === fbUser.uid) {
+        return existingSync.promise;
+      }
+
+      const startedAt = Date.now();
+      const promise = ensureUserProfile(fbUser, languageRef.current)
+        .then((appUser) => {
+          if (mountedRef.current) {
+            setUser(appUser);
+            setCloudProfileSynced(true);
+            setAuthError(null);
+            setAuthReady(true);
+          }
+          return appUser;
+        })
+        .catch((err) => {
+          logAuthDiagnostic({
+            phase: 'syncFirebaseUser',
+            error: err,
+            fbUser,
+            elapsedMs: Date.now() - startedAt,
+          });
+          const hostname = typeof window !== 'undefined' ? window.location.hostname : undefined;
+          const formatted = formatFirebaseAuthError(
+            err,
+            languageRef.current,
+            hostname,
+            resolvedFirebaseAuthDomain
+          );
+          const fallbackUser = buildFallbackAppUser(fbUser, languageRef.current);
+          if (mountedRef.current) {
+            setUser(fallbackUser);
+            setCloudProfileSynced(false);
+            setAuthError(formatted);
+            setAuthReady(true);
+          }
+          return fallbackUser;
+        })
+        .finally(() => {
+          if (syncInFlightRef.current?.promise === promise) {
+            syncInFlightRef.current = null;
+          }
+        });
+
+      syncInFlightRef.current = { uid: fbUser.uid, promise };
+      return promise;
+    },
+    [logAuthDiagnostic]
+  );
 
   // Subscribe to Firebase Auth state changes & process any pending Google redirect result
   useEffect(() => {
     let cancelled = false;
 
-    void resolvePendingGoogleRedirect().then((res) => {
-      if (cancelled) return;
-      if (res.user) {
-        void syncFirebaseUser(res.user).catch((err) => {
-          console.error(err);
+    void resolvePendingGoogleRedirect()
+      .then((res) => {
+        if (cancelled) return;
+        if (res.returnPage) {
+          setActivePage(res.returnPage);
+        }
+        if (res.user) {
+          void syncFirebaseUser(res.user).catch((err) => {
+            logAuthDiagnostic({
+              phase: 'resolvePendingGoogleRedirect',
+              error: err,
+              fbUser: res.user,
+              elapsedMs: res.durationMs,
+              hadPendingRedirect: res.hadPendingRedirect,
+              returnPage: res.returnPage,
+            });
+          });
+        } else if (res.error) {
+          logAuthDiagnostic({
+            phase: 'resolvePendingGoogleRedirect',
+            error: res.error,
+            elapsedMs: res.durationMs,
+            hadPendingRedirect: res.hadPendingRedirect,
+            returnPage: res.returnPage,
+          });
+          const hostname = typeof window !== 'undefined' ? window.location.hostname : undefined;
+          setAuthError(
+            formatFirebaseAuthError(
+              res.error,
+              languageRef.current,
+              hostname,
+              resolvedFirebaseAuthDomain
+            )
+          );
+        }
+      })
+      .catch((err) => {
+        if (cancelled) return;
+        logAuthDiagnostic({
+          phase: 'resolvePendingGoogleRedirect',
+          error: err,
         });
-      } else if (res.error) {
-        const hostname = typeof window !== 'undefined' ? window.location.hostname : undefined;
-        setAuthError(
-          formatFirebaseAuthError(
-            res.error,
-            languageRef.current,
-            hostname,
-            resolvedFirebaseAuthDomain
-          )
-        );
-      }
-    });
+      });
 
     const unsubscribe = subscribeAuthState((fbUser) => {
       if (!fbUser) {
@@ -176,7 +291,11 @@ export default function App() {
       }
 
       void syncFirebaseUser(fbUser).catch((err) => {
-        console.error(err);
+        logAuthDiagnostic({
+          phase: 'syncFirebaseUser',
+          error: err,
+          fbUser,
+        });
       });
     });
 
@@ -184,7 +303,7 @@ export default function App() {
       cancelled = true;
       unsubscribe();
     };
-  }, [syncFirebaseUser]);
+  }, [logAuthDiagnostic, syncFirebaseUser]);
 
   // Keep in-memory Gmail OAuth access token synchronized with Firebase auth lifecycle
   useEffect(() => {
@@ -561,6 +680,8 @@ export default function App() {
       {activePage === 'admin' && (
         <AdminPage
           language={language}
+          sessionToken={adminToken}
+          onSessionTokenChange={setAdminToken}
           onSubscriptionChanged={fetchSubscription}
         />
       )}

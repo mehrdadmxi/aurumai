@@ -5,6 +5,7 @@ import {
   parseGmailMessage,
   type RawGmailMessage,
 } from './gmailHelpers.ts';
+import { extractErrorDiagnostics, retryWithBackoff } from './retry.ts';
 
 const GMAIL_API_BASE = 'https://gmail.googleapis.com/gmail/v1/users/me';
 
@@ -22,32 +23,48 @@ async function gmailFetchJson<T>(
   path: string,
   init?: RequestInit
 ): Promise<T> {
-  const res = await fetch(`${GMAIL_API_BASE}${path}`, {
-    ...init,
-    headers: {
-      Authorization: `Bearer ${accessToken}`,
-      ...(init?.body ? { 'Content-Type': 'application/json' } : {}),
-      ...(init?.headers || {}),
-    },
-  });
+  return retryWithBackoff(
+    async () => {
+      const res = await fetch(`${GMAIL_API_BASE}${path}`, {
+        ...init,
+        headers: {
+          Authorization: `Bearer ${accessToken}`,
+          ...(init?.body ? { 'Content-Type': 'application/json' } : {}),
+          ...(init?.headers || {}),
+        },
+      });
 
-  if (!res.ok) {
-    let errText = `Gmail API error (${res.status})`;
-    try {
-      const payload = (await res.json()) as { error?: { message?: string } };
-      if (payload?.error?.message) {
-        errText = payload.error.message;
+      if (!res.ok) {
+        let errText = `Gmail API error (${res.status})`;
+        try {
+          const payload = (await res.json()) as { error?: { message?: string } };
+          if (payload?.error?.message) {
+            errText = payload.error.message;
+          }
+        } catch {
+          // ignore non-JSON error body
+        }
+        throw new GmailApiError(errText, res.status);
       }
-    } catch {
-      // ignore non-JSON error body
-    }
-    throw new GmailApiError(errText, res.status);
-  }
 
-  if (res.status === 204) {
-    return {} as T;
-  }
-  return (await res.json()) as T;
+      if (res.status === 204) {
+        return {} as T;
+      }
+      return (await res.json()) as T;
+    },
+    {
+      maxAttempts: 3,
+      baseDelayMs: 350,
+      maxDelayMs: 3000,
+      operationName: `gmail:${init?.method || 'GET'}:${path.split('?')[0]}`,
+      onRetry: ({ operationName, attempt, maxAttempts, delayMs, error }) => {
+        console.warn(
+          `[gmail-api] Retrying ${operationName} (${attempt}/${maxAttempts}, delay ${delayMs}ms):`,
+          extractErrorDiagnostics(error)
+        );
+      },
+    }
+  );
 }
 
 export async function fetchGmailLabels(accessToken: string): Promise<GmailLabelInfo[]> {

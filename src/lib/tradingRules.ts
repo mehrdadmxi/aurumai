@@ -587,11 +587,21 @@ export function formatGeminiErrorMessage(rawMessage: string, language: 'fa' | 'e
 }
 
 export function parseApiKeyPool(primaryKey?: string, poolEnv?: string): string[] {
+  const PLACEHOLDER_KEYS = new Set([
+    'MY_GEMINI_API_KEY',
+    'YOUR_GEMINI_API_KEY',
+    'MY_API_KEY',
+    'GEMINI_API_KEY',
+    'REPLACE_ME',
+  ]);
   const candidates: string[] = [];
   const pushSplit = (raw?: string) => {
     if (!raw || typeof raw !== 'string') return;
-    for (const part of raw.split(/[\s,;،|]+/)) {
-      const trimmed = part.trim().replace(/^['"]|['"]$/g, '');
+    for (const part of raw.split(/[\s,;،؛|]+/)) {
+      const trimmed = part
+        .replace(/[\u200B-\u200D\uFEFF]/g, '')
+        .trim()
+        .replace(/^['"]|['"]$/g, '');
       if (trimmed) candidates.push(trimmed);
     }
   };
@@ -602,7 +612,7 @@ export function parseApiKeyPool(primaryKey?: string, poolEnv?: string): string[]
   const seen = new Set<string>();
   const result: string[] = [];
   for (const key of candidates) {
-    if (!key || key === 'MY_GEMINI_API_KEY' || seen.has(key)) continue;
+    if (!key || PLACEHOLDER_KEYS.has(key.toUpperCase()) || seen.has(key)) continue;
     seen.add(key);
     result.push(key);
   }
@@ -626,6 +636,7 @@ export function classifyGeminiRetryAction(errorMessage: string): GeminiRetryActi
     lower.includes('permission_denied') ||
     lower.includes('api_key_invalid') ||
     lower.includes('api key not valid') ||
+    lower.includes('invalid api key') ||
     lower.includes('expired') ||
     lower.includes('unauthenticated')
   ) {
@@ -803,10 +814,40 @@ export function resolveFirebaseAuthDomain(options: {
       .toLowerCase();
   };
 
-  const explicit = cleanHostInput(options.envAuthDomain);
-  if (explicit) return explicit;
-
   const configured = cleanHostInput(options.configuredAuthDomain) || options.configuredAuthDomain;
+  const explicit = cleanHostInput(options.envAuthDomain);
+  if (explicit) {
+    const isExplicitDefaultFirebaseHost =
+      explicit.endsWith('.firebaseapp.com') || explicit.endsWith('.web.app');
+    const configuredProjectPrefix = configured.split('.')[0];
+    const explicitProjectPrefix = explicit.split('.')[0];
+    if (
+      !isExplicitDefaultFirebaseHost ||
+      !configuredProjectPrefix ||
+      explicitProjectPrefix === configuredProjectPrefix
+    ) {
+      return explicit;
+    }
+  }
+
+  const currentHost = cleanHostInput(options.hostname);
+  const isLocalHost =
+    !currentHost ||
+    currentHost === 'localhost' ||
+    currentHost.startsWith('localhost:') ||
+    currentHost === '127.0.0.1' ||
+    currentHost.startsWith('127.0.0.1:') ||
+    currentHost === '0.0.0.0' ||
+    currentHost.startsWith('0.0.0.0:');
+
+  if (
+    !isLocalHost &&
+    !currentHost.endsWith('.firebaseapp.com') &&
+    !currentHost.endsWith('.web.app')
+  ) {
+    return currentHost;
+  }
+
   return configured;
 }
 

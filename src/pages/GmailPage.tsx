@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from 'react';
 import {
   AlertCircle,
   CheckCircle2,
+  ExternalLink,
   FileText,
   Inbox,
   Loader2,
@@ -21,6 +22,7 @@ import { getT } from '../i18n/translations.ts';
 import {
   clearGmailAccessToken,
   connectGmailWithGoogle,
+  connectGmailWithGoogleRedirect,
   resolvedFirebaseAuthDomain,
 } from '../lib/firebase.ts';
 import { formatFirebaseAuthError } from '../lib/firebaseAuthError.ts';
@@ -120,6 +122,7 @@ export function GmailPage({
 }: GmailPageProps) {
   const t = getT(language).gmail;
   const [connecting, setConnecting] = useState(false);
+  const [redirecting, setRedirecting] = useState(false);
   const [loadingMessages, setLoadingMessages] = useState(false);
   const [mutating, setMutating] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -137,6 +140,16 @@ export function GmailPage({
   const [bodyText, setBodyText] = useState('');
 
   const [pendingAction, setPendingAction] = useState<PendingMutationAction | null>(null);
+  const isEmbeddedFrame =
+    typeof window !== 'undefined' &&
+    (() => {
+      try {
+        return window.self !== window.top;
+      } catch {
+        return true;
+      }
+    })();
+  const currentUrl = typeof window !== 'undefined' ? window.location.href : '/';
 
   useEffect(() => {
     if (prefillCompose) {
@@ -201,6 +214,19 @@ export function GmailPage({
       setError(formatFirebaseAuthError(err, language, hostname, resolvedFirebaseAuthDomain));
     } finally {
       setConnecting(false);
+    }
+  };
+
+  const handleConnectGoogleRedirect = async () => {
+    setError(null);
+    setNotice(null);
+    setRedirecting(true);
+    try {
+      await connectGmailWithGoogleRedirect();
+    } catch (err) {
+      const hostname = typeof window !== 'undefined' ? window.location.hostname : undefined;
+      setError(formatFirebaseAuthError(err, language, hostname, resolvedFirebaseAuthDomain));
+      setRedirecting(false);
     }
   };
 
@@ -330,7 +356,38 @@ export function GmailPage({
           className="flex items-start gap-2.5 p-4 rounded-xl bg-rose-950/35 border border-rose-500/35 text-xs text-rose-200 leading-relaxed"
         >
           <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-rose-400" />
-          <span>{error}</span>
+          <div className="space-y-2">
+            <p>{error}</p>
+            <div className="flex flex-wrap items-center gap-4">
+              <a
+                href={currentUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex items-center gap-1.5 text-[#F3E5AB] underline font-medium"
+              >
+                <ExternalLink className="w-3.5 h-3.5" />
+                <span>
+                  {language === 'fa'
+                    ? 'باز کردن صفحه در تب جدید برای اتصال جیمیل'
+                    : 'Open app in a new tab to connect Gmail'}
+                </span>
+              </a>
+              {!isEmbeddedFrame && !gmailToken && (
+                <button
+                  type="button"
+                  onClick={handleConnectGoogleRedirect}
+                  disabled={connecting || redirecting}
+                  className="inline-flex items-center gap-1.5 text-[#F3E5AB] underline font-medium cursor-pointer disabled:opacity-60"
+                >
+                  <span>
+                    {language === 'fa'
+                      ? 'اتصال با تغییر مسیر مرورگر (بدون Popup)'
+                      : 'Try redirect connect (no popup)'}
+                  </span>
+                </button>
+              )}
+            </div>
+          </div>
         </div>
       )}
 
@@ -351,11 +408,46 @@ export function GmailPage({
             <h2 className="text-lg font-bold text-[#F3E5AB]">{t.authTitle}</h2>
             <p className="text-xs text-[#9A9891] leading-relaxed">{t.authDesc}</p>
           </div>
-          <OfficialGoogleButton
-            label={connecting ? t.connectingBtn : t.signInBtn}
-            loading={connecting}
-            onClick={handleConnectGoogle}
-          />
+          <div className="flex flex-wrap items-center gap-3">
+            <OfficialGoogleButton
+              label={connecting ? t.connectingBtn : t.signInBtn}
+              loading={connecting}
+              onClick={handleConnectGoogle}
+            />
+            {isEmbeddedFrame ? (
+              <a
+                href={currentUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-lg text-xs font-medium border border-[#D4AF37]/30 text-[#F3E5AB] hover:bg-[#D4AF37]/10 transition-colors"
+              >
+                <ExternalLink className="w-3.5 h-3.5" />
+                <span>
+                  {language === 'fa'
+                    ? 'باز کردن در تب جدید'
+                    : 'Open in New Tab'}
+                </span>
+              </a>
+            ) : (
+              <button
+                type="button"
+                onClick={handleConnectGoogleRedirect}
+                disabled={connecting || redirecting}
+                className="inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-lg text-xs font-medium border border-[#D4AF37]/30 text-[#F3E5AB] hover:bg-[#D4AF37]/10 transition-colors disabled:opacity-60 cursor-pointer"
+              >
+                {redirecting && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                <span>
+                  {redirecting
+                    ? language === 'fa'
+                      ? 'در حال هدایت به گوگل...'
+                      : 'Redirecting to Google...'
+                    : language === 'fa'
+                      ? 'اتصال با مرورگر (Redirect)'
+                      : 'Connect with Redirect'}
+                </span>
+              </button>
+            )}
+          </div>
         </section>
       ) : (
         <>

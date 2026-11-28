@@ -27,8 +27,10 @@
         },
         "photoURL": {
           "type": "string",
-          "description": "Optional profile avatar URL.",
-          "maxLength": 500
+          "description": "Optional profile avatar HTTPS URL.",
+          "minLength": 8,
+          "maxLength": 500,
+          "pattern": "^https://.+"
         },
         "tier": {
           "type": "string",
@@ -89,6 +91,17 @@
         },
         "signalStatus": {
           "type": "string",
+          "enum": [
+            "ACTIVE",
+            "ENTRY REACHED",
+            "TP1 HIT",
+            "TP2 HIT",
+            "TP3 HIT",
+            "STOP LOSS HIT",
+            "EXPIRED",
+            "INVALIDATED",
+            "UNVERIFIED"
+          ],
           "description": "Signal tracking status.",
           "minLength": 1,
           "maxLength": 32

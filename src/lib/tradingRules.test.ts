@@ -293,15 +293,16 @@ test('parseApiKeyPool deduplicates pool keys, strips quotes/placeholders, and ke
   const keys = parseApiKeyPool('AQ.Primary', '"AQ.Key1", AIzaKey2 ; AQ.Key1\nMY_GEMINI_API_KEY');
   assert.deepEqual(keys, ['AQ.Key1', 'AIzaKey2', 'AQ.Primary']);
   assert.deepEqual(
-    parseApiKeyPool('AQ.K1 ، AQ.K2, AQ.K3', ''),
+    parseApiKeyPool('AQ.K1 ، AQ.K2؛ \u200BAQ.K3', ''),
     ['AQ.K1', 'AQ.K2', 'AQ.K3']
   );
-  assert.deepEqual(parseApiKeyPool('MY_GEMINI_API_KEY', ''), []);
+  assert.deepEqual(parseApiKeyPool('MY_GEMINI_API_KEY, YOUR_GEMINI_API_KEY', ''), []);
 });
 
 test('classifyGeminiRetryAction classifies 429, 403, 503, timeouts, and 400 properly', () => {
   assert.equal(classifyGeminiRetryAction('429 RESOURCE_EXHAUSTED quota exceeded'), 'rotate_cooldown');
   assert.equal(classifyGeminiRetryAction('403 API_KEY_INVALID'), 'rotate_auth');
+  assert.equal(classifyGeminiRetryAction('400 Invalid API key'), 'rotate_auth');
   assert.equal(classifyGeminiRetryAction('API key expired'), 'rotate_auth');
   assert.equal(classifyGeminiRetryAction('503 UNAVAILABLE high demand'), 'retry_transient');
   assert.equal(classifyGeminiRetryAction('This operation was aborted'), 'retry_transient');
@@ -367,35 +368,50 @@ test('parseGoogleNewsRss parses RSS items, XML entities, and publisher cleanly',
   assert.equal(items[0].publishedAt, '2026-11-20T08:35:48.000Z');
 });
 
-test('resolveFirebaseAuthDomain preserves configured Firebase authDomain across AI Studio, localhost, and custom domains', () => {
+test('resolveFirebaseAuthDomain uses same-origin proxy on hosted domains and falls back to configured authDomain on localhost', () => {
   assert.equal(
     resolveFirebaseAuthDomain({
       hostname: 'aurumgold.ir',
-      configuredAuthDomain: 'totemic-booking-rvc14.firebaseapp.com',
+      configuredAuthDomain: 'aurumai-8f355.firebaseapp.com',
     }),
-    'totemic-booking-rvc14.firebaseapp.com'
+    'aurumgold.ir'
   );
   assert.equal(
     resolveFirebaseAuthDomain({
       hostname: 'ais-dev-xyz.europe-west2.run.app',
-      configuredAuthDomain: 'totemic-booking-rvc14.firebaseapp.com',
+      configuredAuthDomain: 'aurumai-8f355.firebaseapp.com',
     }),
-    'totemic-booking-rvc14.firebaseapp.com'
+    'ais-dev-xyz.europe-west2.run.app'
+  );
+  assert.equal(
+    resolveFirebaseAuthDomain({
+      hostname: 'ais-pre-tdyg6gbbsm7yopjpaayum3-67146333470.europe-west2.run.app',
+      configuredAuthDomain: 'aurumai-8f355.firebaseapp.com',
+    }),
+    'ais-pre-tdyg6gbbsm7yopjpaayum3-67146333470.europe-west2.run.app'
   );
   assert.equal(
     resolveFirebaseAuthDomain({
       hostname: 'localhost',
-      configuredAuthDomain: 'totemic-booking-rvc14.firebaseapp.com',
+      configuredAuthDomain: 'aurumai-8f355.firebaseapp.com',
     }),
-    'totemic-booking-rvc14.firebaseapp.com'
+    'aurumai-8f355.firebaseapp.com'
   );
   assert.equal(
     resolveFirebaseAuthDomain({
       hostname: 'aurumgold.ir',
-      configuredAuthDomain: 'totemic-booking-rvc14.firebaseapp.com',
+      configuredAuthDomain: 'aurumai-8f355.firebaseapp.com',
       envAuthDomain: 'https://custom.aurum.app/',
     }),
     'custom.aurum.app'
+  );
+  assert.equal(
+    resolveFirebaseAuthDomain({
+      hostname: 'ais-dev-xyz.europe-west2.run.app',
+      configuredAuthDomain: 'aurumai-8f355.firebaseapp.com',
+      envAuthDomain: 'totemic-booking-rvc14.firebaseapp.com',
+    }),
+    'ais-dev-xyz.europe-west2.run.app'
   );
 });
 

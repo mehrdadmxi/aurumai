@@ -109,6 +109,14 @@ export const translations = {
         'تولید گزارش نهایی تحلیل',
       ],
       pipelineNote: 'تمامی مراحل مستقیماً توسط سرور و Gemini Vision اجرا می‌شوند (بدون شبیه‌سازی).',
+      gptValidationTitle: 'اعتبارسنجی ثانویه با سرویس GPT (اختیاری)',
+      gptValidationDesc:
+        'پس از اتمام تحلیل تصویری Gemini Vision، جهت بازار، نسبت ریسک به ریوارد و هم‌خوانی با قیمت مرجع توسط سرویس OpenAI-compatible سرور راستی‌آزمایی می‌شود.',
+      gptValidationUnconfigured:
+        'کلید سرویس OpenAI-compatible در تنظیمات محرمانه سرور تعریف نشده است؛ تحلیل اصلی همچنان با Gemini Vision اجرا می‌شود.',
+      gptValidationStage: 'در حال اجرای لایه اعتبارسنجی ثانویه GPT روی نتایج Gemini Vision...',
+      gptValidationWarning:
+        'اعتبارسنجی ثانویه GPT تکمیل نشد، اما گزارش اصلی Gemini Vision بدون تغییر حفظ گردید.',
     },
     report: {
       title: 'گزارش جامع تحلیل هوش مصنوعی XAUUSD',
@@ -453,6 +461,14 @@ export const translations = {
         'Generating the final report',
       ],
       pipelineNote: 'Stages track real backend execution across GoldAPI, Apify, and Gemini Vision.',
+      gptValidationTitle: 'Secondary GPT Validation Layer (Optional)',
+      gptValidationDesc:
+        'Optionally cross-check Gemini Vision’s completed trading plan, Risk-to-Reward alignment, and GoldAPI proximity via the server-side OpenAI-compatible service.',
+      gptValidationUnconfigured:
+        'OPENAI_API_KEY is not configured in server secrets yet; Gemini Vision will still complete the full analysis.',
+      gptValidationStage: 'Running secondary GPT validation layer on Gemini Vision results...',
+      gptValidationWarning:
+        'Secondary GPT validation could not be completed; Gemini Vision’s primary report was preserved.',
     },
     report: {
       title: 'Aurum AI XAUUSD Analysis Report',

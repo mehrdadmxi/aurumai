@@ -1,14 +1,8 @@
 import { initializeApp } from 'firebase/app';
 import {
-  type Auth,
-  browserLocalPersistence,
-  browserPopupRedirectResolver,
-  browserSessionPersistence,
   getAuth,
   getRedirectResult,
   GoogleAuthProvider,
-  indexedDBLocalPersistence,
-  initializeAuth,
   onAuthStateChanged,
   signInWithPopup,
   signInWithRedirect,
@@ -23,6 +17,7 @@ import {
   getDoc,
   getDocFromServer,
   getFirestore,
+  initializeFirestore,
   limit,
   onSnapshot,
   query,
@@ -32,6 +27,7 @@ import {
   where,
 } from 'firebase/firestore';
 import firebaseConfig from '../../firebase-applet-config.json';
+import { extractErrorDiagnostics, retryWithBackoff } from './retry.ts';
 import { resolveFirebaseAuthDomain } from './tradingRules.ts';
 import type { AnalysisReport, AppUser, Language, SubscriptionTier } from '../types.ts';
 
@@ -49,43 +45,145 @@ const app = initializeApp({
   authDomain: resolvedFirebaseAuthDomain,
 });
 
-export const db = firebaseConfig.firestoreDatabaseId
-  ? getFirestore(app, firebaseConfig.firestoreDatabaseId)
-  : getFirestore(app);
-
-function initPersistentAuth(): Auth {
+function createFirestoreInstance() {
   try {
-    return initializeAuth(app, {
-      persistence: [
-        indexedDBLocalPersistence,
-        browserLocalPersistence,
-        browserSessionPersistence,
-      ],
-      popupRedirectResolver: browserPopupRedirectResolver,
-    });
+    return initializeFirestore(
+      app,
+      { experimentalAutoDetectLongPolling: true },
+      firebaseConfig.firestoreDatabaseId || undefined
+    );
   } catch {
-    return getAuth(app);
+    return firebaseConfig.firestoreDatabaseId
+      ? getFirestore(app, firebaseConfig.firestoreDatabaseId)
+      : getFirestore(app);
   }
 }
 
-export const auth = initPersistentAuth();
+export const db = createFirestoreInstance();
+
+export const auth = getAuth(app);
 auth.useDeviceLanguage();
 
+export const isSameOriginAuthProxyActive =
+  typeof window !== 'undefined' &&
+  !resolvedFirebaseAuthDomain.endsWith('.firebaseapp.com') &&
+  !resolvedFirebaseAuthDomain.endsWith('.web.app');
+
+const shouldUseSameOriginAuthProxy = isSameOriginAuthProxyActive;
+
+if (shouldUseSameOriginAuthProxy) {
+  try {
+    const authConfig = auth.config as {
+      apiHost?: string;
+      tokenApiHost?: string;
+      apiScheme?: string;
+    };
+    authConfig.apiScheme = window.location.protocol.replace(':', '') || 'https';
+    authConfig.apiHost = `${window.location.host}/__/idtk`;
+    authConfig.tokenApiHost = `${window.location.host}/__/stkn`;
+  } catch (err) {
+    console.warn('[firebase-auth] Unable to apply same-origin auth.config overrides:', err);
+  }
+}
+
+let sameOriginGapiPromise: Promise<void> | null = null;
+
+function loadSameOriginGapiScriptOnce(): Promise<void> {
+  return new Promise<void>((resolve, reject) => {
+    const win = window as Window & { gapi?: { load?: unknown; iframes?: unknown } };
+    if (win.gapi?.iframes || win.gapi?.load) {
+      resolve();
+      return;
+    }
+
+    const existing = document.querySelector<HTMLScriptElement>('script[data-aurum-gapi="1"]');
+    if (existing) {
+      existing.remove();
+    }
+
+    const script = document.createElement('script');
+    let settled = false;
+    const cleanup = () => {
+      window.clearTimeout(timer);
+      script.removeEventListener('load', onLoad);
+      script.removeEventListener('error', onError);
+    };
+    const onLoad = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      if (win.gapi?.load || win.gapi?.iframes) {
+        resolve();
+      } else {
+        reject(new Error('Failed to initialize same-origin GAPI loader (auth/network-request-failed)'));
+      }
+    };
+    const onError = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      script.remove();
+      reject(new Error('Network error loading /__/gapi/js/api.js (auth/network-request-failed)'));
+    };
+
+    const timer = window.setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      script.remove();
+      reject(new Error('Timed out loading /__/gapi/js/api.js (auth/network-request-failed)'));
+    }, 4500);
+
+    script.addEventListener('load', onLoad, { once: true });
+    script.addEventListener('error', onError, { once: true });
+    script.src = '/__/gapi/js/api.js';
+    script.async = true;
+    script.defer = true;
+    script.dataset.aurumGapi = '1';
+    document.head.appendChild(script);
+  });
+}
+
+function ensureSameOriginGapiLoaded(): Promise<void> {
+  if (!shouldUseSameOriginAuthProxy || typeof document === 'undefined') {
+    return Promise.resolve();
+  }
+  const win = window as Window & { gapi?: { load?: unknown; iframes?: unknown } };
+  if (win.gapi?.iframes || win.gapi?.load) {
+    return Promise.resolve();
+  }
+  if (sameOriginGapiPromise) {
+    return sameOriginGapiPromise;
+  }
+  sameOriginGapiPromise = retryWithBackoff(() => loadSameOriginGapiScriptOnce(), {
+    maxAttempts: 2,
+    baseDelayMs: 250,
+    maxDelayMs: 1000,
+    operationName: 'firebase-auth:loadSameOriginGapi',
+    onRetry: ({ attempt, maxAttempts, delayMs, error }) => {
+      console.warn(
+        `[firebase-auth] Retrying GAPI script load (${attempt}/${maxAttempts}) in ${delayMs}ms:`,
+        extractErrorDiagnostics(error)
+      );
+    },
+  }).catch((err) => {
+    sameOriginGapiPromise = null;
+    console.warn('[firebase-auth] GAPI preload did not complete cleanly:', extractErrorDiagnostics(err));
+  });
+  return sameOriginGapiPromise;
+}
+
+if (shouldUseSameOriginAuthProxy && typeof document !== 'undefined') {
+  void ensureSameOriginGapiLoaded();
+}
+
+// Minimal Gmail scopes matching actual client calls in src/lib/gmail.ts
+// (Sign-in in ProfilePage uses only non-sensitive 'profile' and 'email' scopes).
 export const GMAIL_SCOPES: string[] = [
-  'https://mail.google.com/',
-  'https://www.googleapis.com/auth/gmail.addons.current.action.compose',
-  'https://www.googleapis.com/auth/gmail.addons.current.message.action',
-  'https://www.googleapis.com/auth/gmail.addons.current.message.metadata',
-  'https://www.googleapis.com/auth/gmail.addons.current.message.readonly',
-  'https://www.googleapis.com/auth/gmail.compose',
-  'https://www.googleapis.com/auth/gmail.insert',
-  'https://www.googleapis.com/auth/gmail.labels',
-  'https://www.googleapis.com/auth/gmail.metadata',
-  'https://www.googleapis.com/auth/gmail.modify',
   'https://www.googleapis.com/auth/gmail.readonly',
+  'https://www.googleapis.com/auth/gmail.compose',
   'https://www.googleapis.com/auth/gmail.send',
-  'https://www.googleapis.com/auth/gmail.settings.basic',
-  'https://www.googleapis.com/auth/gmail.settings.sharing',
+  'https://www.googleapis.com/auth/gmail.modify',
 ];
 
 // Strictly in-memory OAuth access token cache (never stored in localStorage or sessionStorage).
@@ -116,27 +214,103 @@ export function subscribeGmailAccessToken(
   };
 }
 
-// Proactively initialize browserPopupRedirectResolver and preserve any redirect result/error
-// returned after signInWithRedirect on strict/mobile browsers.
-const pendingRedirectPromise: Promise<{ user: FirebaseUser | null; error: unknown | null }> =
-  typeof window !== 'undefined'
-    ? getRedirectResult(auth, browserPopupRedirectResolver)
-        .then((res) => {
-          if (res) {
-            const cred = GoogleAuthProvider.credentialFromResult(res);
-            if (cred?.accessToken) {
-              setCachedAccessToken(cred.accessToken);
-            }
-          }
-          return { user: res?.user ?? null, error: null };
-        })
-        .catch((err) => ({ user: null, error: err }))
-    : Promise.resolve({ user: null, error: null });
+const REDIRECT_PENDING_KEY = 'aurum_google_redirect_pending';
+const REDIRECT_RETURN_PAGE_KEY = 'aurum_google_redirect_return_page';
 
-export async function resolvePendingGoogleRedirect(): Promise<{
+function consumeRedirectPendingFlag(): boolean {
+  if (typeof window === 'undefined') return false;
+  try {
+    const pending = window.sessionStorage.getItem(REDIRECT_PENDING_KEY) === '1';
+    window.sessionStorage.removeItem(REDIRECT_PENDING_KEY);
+    return pending;
+  } catch {
+    return false;
+  }
+}
+
+export function consumeRedirectReturnPage(): 'profile' | 'gmail' | null {
+  if (typeof window === 'undefined') return null;
+  try {
+    const page = window.sessionStorage.getItem(REDIRECT_RETURN_PAGE_KEY);
+    window.sessionStorage.removeItem(REDIRECT_RETURN_PAGE_KEY);
+    return page === 'profile' || page === 'gmail' ? page : null;
+  } catch {
+    return null;
+  }
+}
+
+function markRedirectPendingFlag(returnPage?: 'profile' | 'gmail'): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.sessionStorage.setItem(REDIRECT_PENDING_KEY, '1');
+    if (returnPage) {
+      window.sessionStorage.setItem(REDIRECT_RETURN_PAGE_KEY, returnPage);
+    }
+  } catch {
+    // Ignore storage restriction in embedded iframes
+  }
+}
+
+export interface PendingGoogleRedirectResult {
   user: FirebaseUser | null;
   error: unknown | null;
-}> {
+  returnPage: 'profile' | 'gmail' | null;
+  hadPendingRedirect: boolean;
+  durationMs: number;
+}
+
+// Preserve any redirect result returned after an explicit signInWithRedirect flow,
+// without surfacing passive third-party storage warnings on normal page load inside iframes.
+const pendingRedirectPromise: Promise<PendingGoogleRedirectResult> =
+  typeof window !== 'undefined'
+    ? (() => {
+        const startedAt = Date.now();
+        const hadPendingRedirect = consumeRedirectPendingFlag();
+        const returnPage = consumeRedirectReturnPage();
+        return retryWithBackoff(() => getRedirectResult(auth), {
+          maxAttempts: 3,
+          baseDelayMs: 350,
+          maxDelayMs: 2000,
+          operationName: 'firebase-auth:getRedirectResult',
+          onRetry: ({ attempt, maxAttempts, delayMs, error }) => {
+            console.warn(
+              `[firebase-auth] Retrying getRedirectResult (${attempt}/${maxAttempts}) in ${delayMs}ms:`,
+              extractErrorDiagnostics(error)
+            );
+          },
+        })
+          .then((res) => {
+            if (res) {
+              const cred = GoogleAuthProvider.credentialFromResult(res);
+              if (cred?.accessToken) {
+                setCachedAccessToken(cred.accessToken);
+              }
+            }
+            return {
+              user: res?.user ?? null,
+              error: null,
+              returnPage,
+              hadPendingRedirect,
+              durationMs: Date.now() - startedAt,
+            };
+          })
+          .catch((err) => ({
+            user: null,
+            error: hadPendingRedirect ? err : null,
+            returnPage,
+            hadPendingRedirect,
+            durationMs: Date.now() - startedAt,
+          }));
+      })()
+    : Promise.resolve({
+        user: null,
+        error: null,
+        returnPage: null,
+        hadPendingRedirect: false,
+        durationMs: 0,
+      });
+
+export async function resolvePendingGoogleRedirect(): Promise<PendingGoogleRedirectResult> {
   return pendingRedirectPromise;
 }
 
@@ -196,7 +370,12 @@ export function handleFirestoreError(
 
 async function testConnection() {
   try {
-    await getDocFromServer(doc(db, 'test', 'connection'));
+    await retryWithBackoff(() => getDocFromServer(doc(db, 'test', 'connection')), {
+      maxAttempts: 3,
+      baseDelayMs: 300,
+      maxDelayMs: 2000,
+      operationName: 'firestore:testConnection',
+    });
   } catch (error) {
     if (error instanceof Error && error.message.includes('the client is offline')) {
       console.error('Please check your Firebase configuration.');
@@ -249,11 +428,30 @@ function createGoogleProvider(includeGmailScopes = false, loginHint?: string | n
   return provider;
 }
 
+function isRetryableAuthNetworkError(error: unknown): boolean {
+  const { code, message } = extractErrorDiagnostics(error);
+  if (code === 'auth/network-request-failed') return true;
+  const lower = message.toLowerCase();
+  return lower.includes('network-request-failed') || lower.includes('failed to fetch');
+}
+
 export async function signInWithGoogle(): Promise<FirebaseUser> {
-  const result = await signInWithPopup(
-    auth,
-    createGoogleProvider(false),
-    browserPopupRedirectResolver
+  await ensureSameOriginGapiLoaded();
+  const result = await retryWithBackoff(
+    () => signInWithPopup(auth, createGoogleProvider(false)),
+    {
+      maxAttempts: 2,
+      baseDelayMs: 450,
+      maxDelayMs: 1200,
+      operationName: 'firebase-auth:signInWithPopup',
+      shouldRetry: (err) => isRetryableAuthNetworkError(err),
+      onRetry: ({ attempt, maxAttempts, delayMs, error }) => {
+        console.warn(
+          `[firebase-auth] Retrying signInWithGoogle popup after transient network error (${attempt}/${maxAttempts}, delay ${delayMs}ms):`,
+          extractErrorDiagnostics(error)
+        );
+      },
+    }
   );
   return result.user;
 }
@@ -262,10 +460,22 @@ export async function connectGmailWithGoogle(): Promise<{
   user: FirebaseUser;
   accessToken: string;
 }> {
-  const result = await signInWithPopup(
-    auth,
-    createGoogleProvider(true, auth.currentUser?.email),
-    browserPopupRedirectResolver
+  await ensureSameOriginGapiLoaded();
+  const result = await retryWithBackoff(
+    () => signInWithPopup(auth, createGoogleProvider(true, auth.currentUser?.email)),
+    {
+      maxAttempts: 2,
+      baseDelayMs: 450,
+      maxDelayMs: 1200,
+      operationName: 'firebase-auth:connectGmailPopup',
+      shouldRetry: (err) => isRetryableAuthNetworkError(err),
+      onRetry: ({ attempt, maxAttempts, delayMs, error }) => {
+        console.warn(
+          `[firebase-auth] Retrying connectGmailWithGoogle popup after transient network error (${attempt}/${maxAttempts}, delay ${delayMs}ms):`,
+          extractErrorDiagnostics(error)
+        );
+      },
+    }
   );
   const credential = GoogleAuthProvider.credentialFromResult(result);
   if (!credential?.accessToken) {
@@ -275,8 +485,33 @@ export async function connectGmailWithGoogle(): Promise<{
   return { user: result.user, accessToken: credential.accessToken };
 }
 
+export async function connectGmailWithGoogleRedirect(): Promise<void> {
+  await ensureSameOriginGapiLoaded();
+  markRedirectPendingFlag('gmail');
+  await retryWithBackoff(
+    () => signInWithRedirect(auth, createGoogleProvider(true, auth.currentUser?.email)),
+    {
+      maxAttempts: 2,
+      baseDelayMs: 400,
+      operationName: 'firebase-auth:connectGmailRedirect',
+      shouldRetry: (err) => isRetryableAuthNetworkError(err),
+    }
+  );
+}
+
+export function getCurrentFirebaseUser(): FirebaseUser | null {
+  return auth.currentUser;
+}
+
 export async function signInWithGoogleRedirect(): Promise<void> {
-  await signInWithRedirect(auth, createGoogleProvider(false), browserPopupRedirectResolver);
+  await ensureSameOriginGapiLoaded();
+  markRedirectPendingFlag('profile');
+  await retryWithBackoff(() => signInWithRedirect(auth, createGoogleProvider(false)), {
+    maxAttempts: 2,
+    baseDelayMs: 400,
+    operationName: 'firebase-auth:signInWithRedirect',
+    shouldRetry: (err) => isRetryableAuthNetworkError(err),
+  });
 }
 
 export function buildFallbackAppUser(
@@ -290,7 +525,8 @@ export function buildFallbackAppUser(
     120,
     'Trader'
   );
-  const photoURL = fbUser.photoURL ? clampStr(fbUser.photoURL, 500) : undefined;
+  const rawPhoto = fbUser.photoURL ? clampStr(fbUser.photoURL, 500) : '';
+  const photoURL = rawPhoto.startsWith('https://') ? rawPhoto : undefined;
   return {
     id: uid,
     uid,
@@ -325,6 +561,14 @@ export async function ensureUserProfile(
   fbUser: FirebaseUser,
   preferredLanguage: Language
 ): Promise<AppUser> {
+  if (!fbUser.emailVerified) {
+    const err = new Error('Google account email is not verified (auth/unverified-email).') as Error & {
+      code?: string;
+    };
+    err.code = 'auth/unverified-email';
+    throw err;
+  }
+
   const uid = fbUser.uid;
   const userPath = `users/${uid}`;
   const ref = doc(db, 'users', uid);
@@ -335,7 +579,8 @@ export async function ensureUserProfile(
     120,
     'Trader'
   );
-  const photoURL = fbUser.photoURL ? clampStr(fbUser.photoURL, 500) : undefined;
+  const rawPhoto = fbUser.photoURL ? clampStr(fbUser.photoURL, 500) : '';
+  const photoURL = rawPhoto.startsWith('https://') ? rawPhoto : undefined;
 
   let existingTier: SubscriptionTier = 'FREE';
   let createdIso = new Date().toISOString();
@@ -344,7 +589,18 @@ export async function ensureUserProfile(
   let docExists = false;
   let storedData: Record<string, unknown> | null = null;
   try {
-    const snap = await getDoc(ref);
+    const snap = await retryWithBackoff(() => getDoc(ref), {
+      maxAttempts: 3,
+      baseDelayMs: 350,
+      maxDelayMs: 2500,
+      operationName: `firestore:getDoc(${userPath})`,
+      onRetry: ({ attempt, maxAttempts, delayMs, error }) => {
+        console.warn(
+          `[firestore] Retrying profile read (${attempt}/${maxAttempts}) in ${delayMs}ms:`,
+          extractErrorDiagnostics(error)
+        );
+      },
+    });
     if (snap.exists()) {
       docExists = true;
       const data = snap.data() as Record<string, unknown>;
@@ -375,7 +631,18 @@ export async function ensureUserProfile(
         updatedAt: serverTimestamp(),
       };
       if (photoURL) createPayload.photoURL = photoURL;
-      await setDoc(ref, createPayload);
+      await retryWithBackoff(() => setDoc(ref, createPayload), {
+        maxAttempts: 3,
+        baseDelayMs: 350,
+        maxDelayMs: 2500,
+        operationName: `firestore:setDoc(${userPath})`,
+        onRetry: ({ attempt, maxAttempts, delayMs, error }) => {
+          console.warn(
+            `[firestore] Retrying profile creation (${attempt}/${maxAttempts}) in ${delayMs}ms:`,
+            extractErrorDiagnostics(error)
+          );
+        },
+      });
     } catch (error) {
       handleFirestoreError(error, OperationType.CREATE, userPath);
     }
@@ -396,7 +663,18 @@ export async function ensureUserProfile(
           updatedAt: serverTimestamp(),
         };
         if (photoURL) updatePayload.photoURL = photoURL;
-        await updateDoc(ref, updatePayload);
+        await retryWithBackoff(() => updateDoc(ref, updatePayload), {
+          maxAttempts: 3,
+          baseDelayMs: 350,
+          maxDelayMs: 2500,
+          operationName: `firestore:updateDoc(${userPath})`,
+          onRetry: ({ attempt, maxAttempts, delayMs, error }) => {
+            console.warn(
+              `[firestore] Retrying profile update (${attempt}/${maxAttempts}) in ${delayMs}ms:`,
+              extractErrorDiagnostics(error)
+            );
+          },
+        });
       } catch (error) {
         handleFirestoreError(error, OperationType.UPDATE, userPath);
       }
@@ -423,10 +701,19 @@ export async function updateUserLanguagePreference(
 ): Promise<void> {
   const path = `users/${uid}`;
   try {
-    await updateDoc(doc(db, 'users', uid), {
-      language,
-      updatedAt: serverTimestamp(),
-    });
+    await retryWithBackoff(
+      () =>
+        updateDoc(doc(db, 'users', uid), {
+          language,
+          updatedAt: serverTimestamp(),
+        }),
+      {
+        maxAttempts: 3,
+        baseDelayMs: 350,
+        maxDelayMs: 2500,
+        operationName: `firestore:updateLanguage(${path})`,
+      }
+    );
   } catch (error) {
     handleFirestoreError(error, OperationType.UPDATE, path);
   }
@@ -438,23 +725,44 @@ export async function saveAnalysisToFirestore(
 ): Promise<void> {
   const safeId = sanitizeDocId(report.id);
   const path = `users/${uid}/analyses/${safeId}`;
-  const cleanReport = stripUndefinedDeep({ ...report, id: safeId });
+  const cleanReport = stripUndefinedDeep({
+    ...report,
+    id: safeId,
+    symbol: 'XAUUSD' as const,
+    language: (report.language === 'en' ? 'en' : 'fa') as Language,
+    createdAt: clampStr(report.createdAt, 40, new Date().toISOString()),
+    marketDirection: clampStr(report.marketDirection, 600, 'Neutral / Unclear'),
+    setupInvalidation: clampStr(report.setupInvalidation, 4000, ''),
+    chartInspections: Array.isArray(report.chartInspections) ? report.chartInspections.slice(0, 5) : [],
+    validationOverrides: Array.isArray(report.validationOverrides)
+      ? report.validationOverrides.slice(0, 20).map((item) => clampStr(String(item), 300))
+      : [],
+  });
   const summaryText = clampStr(report.detailedExplanation?.decisionReason, 4000, report.marketDirection);
 
   try {
-    await setDoc(doc(db, 'users', uid, 'analyses', safeId), {
-      id: safeId,
-      userId: uid,
-      symbol: 'XAUUSD',
-      language: report.language === 'en' ? 'en' : 'fa',
-      decision: report.decision,
-      signalStatus: clampStr(report.signalStatus, 32, 'ACTIVE'),
-      analysisStatus: report.analysisStatus,
-      createdAt: clampStr(report.createdAt, 40, new Date().toISOString()),
-      serverCreatedAt: serverTimestamp(),
-      ...(summaryText ? { summary: summaryText } : {}),
-      reportPayload: cleanReport,
-    });
+    await retryWithBackoff(
+      () =>
+        setDoc(doc(db, 'users', uid, 'analyses', safeId), {
+          id: safeId,
+          userId: uid,
+          symbol: 'XAUUSD',
+          language: cleanReport.language,
+          decision: cleanReport.decision,
+          signalStatus: clampStr(cleanReport.signalStatus, 32, 'ACTIVE'),
+          analysisStatus: cleanReport.analysisStatus,
+          createdAt: cleanReport.createdAt,
+          serverCreatedAt: serverTimestamp(),
+          ...(summaryText ? { summary: summaryText } : {}),
+          reportPayload: cleanReport,
+        }),
+      {
+        maxAttempts: 3,
+        baseDelayMs: 350,
+        maxDelayMs: 2500,
+        operationName: `firestore:saveAnalysis(${path})`,
+      }
+    );
   } catch (error) {
     handleFirestoreError(error, OperationType.CREATE, path);
   }
@@ -467,7 +775,12 @@ export async function deleteAnalysisFromFirestore(
   const safeId = sanitizeDocId(analysisId);
   const path = `users/${uid}/analyses/${safeId}`;
   try {
-    await deleteDoc(doc(db, 'users', uid, 'analyses', safeId));
+    await retryWithBackoff(() => deleteDoc(doc(db, 'users', uid, 'analyses', safeId)), {
+      maxAttempts: 3,
+      baseDelayMs: 350,
+      maxDelayMs: 2500,
+      operationName: `firestore:deleteAnalysis(${path})`,
+    });
   } catch (error) {
     handleFirestoreError(error, OperationType.DELETE, path);
   }

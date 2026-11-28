@@ -9,6 +9,7 @@ import {
 } from '../src/lib/tradingRules.ts';
 import { runtimeStore } from './config.ts';
 import { executeWithGeminiKeyPool, getGeminiApiKeys } from './geminiPool.ts';
+import { getGptApiKeys, translateNewsWithGpt } from './openaiService.ts';
 
 const TRANSLATION_CACHE_PATH = '/tmp/aurum-news-translations.json';
 let cachedNews: NewsFeedState | null = null;
@@ -100,11 +101,10 @@ async function translateNewsItemsToPersian(items: NewsItem[]): Promise<NewsItem[
     return merged;
   }
 
-  if (Date.now() < translationCooldownUntil) {
-    return merged;
-  }
+  const canTryGemini = Date.now() >= translationCooldownUntil && getGeminiApiKeys().length > 0;
+  const canTryGpt = getGptApiKeys().length > 0;
 
-  if (getGeminiApiKeys().length === 0) {
+  if (!canTryGemini && !canTryGpt) {
     return merged;
   }
 
@@ -123,76 +123,106 @@ async function translateNewsItemsToPersian(items: NewsItem[]): Promise<NewsItem[
 
   inFlightTranslation = (async () => {
     try {
-      const inputPayload = pendingItems.map((item) => ({
-        id: item.id,
-        headline: item.headline,
-        summary: (item.summary || '').slice(0, 180),
-      }));
+      let remaining = [...pendingItems];
 
-      const response = await executeWithGeminiKeyPool(
-        (ai, { abortSignal }) =>
-          ai.models.generateContent({
-            model: 'gemini-3.1-flash-lite',
-            contents: `Translate the following financial/economic news items accurately into natural, professional Persian (Farsi) used by gold (XAUUSD) and forex traders. Keep financial tickers/abbreviations like XAUUSD, FOMC, CPI, PCE, NFP, DXY, Fed clear and accurate. Return one translated entry per item id.\n\nItems:\n${JSON.stringify(inputPayload)}`,
-            config: {
-              systemInstruction:
-                'You are a professional financial translator specializing in macroeconomics, Federal Reserve policy, inflation, and XAUUSD gold news. Translate English headlines and summaries into concise, accurate Persian (Farsi) without adding invented facts.',
-              thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL },
-              responseMimeType: 'application/json',
-              responseSchema: {
-                type: Type.ARRAY,
-                items: {
-                  type: Type.OBJECT,
-                  properties: {
-                    id: { type: Type.STRING },
-                    headlineFa: { type: Type.STRING },
-                    summaryFa: { type: Type.STRING },
+      if (canTryGemini && remaining.length > 0) {
+        try {
+          const inputPayload = remaining.map((item) => ({
+            id: item.id,
+            headline: item.headline,
+            summary: (item.summary || '').slice(0, 180),
+          }));
+
+          const response = await executeWithGeminiKeyPool(
+            (ai, { abortSignal }) =>
+              ai.models.generateContent({
+                model: 'gemini-3.1-flash-lite',
+                contents: `Translate the following financial/economic news items accurately into natural, professional Persian (Farsi) used by gold (XAUUSD) and forex traders. Keep financial tickers/abbreviations like XAUUSD, FOMC, CPI, PCE, NFP, DXY, Fed clear and accurate. Return one translated entry per item id.\n\nItems:\n${JSON.stringify(inputPayload)}`,
+                config: {
+                  systemInstruction:
+                    'You are a professional financial translator specializing in macroeconomics, Federal Reserve policy, inflation, and XAUUSD gold news. Translate English headlines and summaries into concise, accurate Persian (Farsi) without adding invented facts.',
+                  thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL },
+                  responseMimeType: 'application/json',
+                  responseSchema: {
+                    type: Type.ARRAY,
+                    items: {
+                      type: Type.OBJECT,
+                      properties: {
+                        id: { type: Type.STRING },
+                        headlineFa: { type: Type.STRING },
+                        summaryFa: { type: Type.STRING },
+                      },
+                      required: ['id', 'headlineFa'],
+                    },
                   },
-                  required: ['id', 'headlineFa'],
+                  ...(abortSignal ? { abortSignal } : {}),
                 },
-              },
-              ...(abortSignal ? { abortSignal } : {}),
-            },
-          }),
-        {
-          modelScope: 'gemini-3.1-flash-lite',
-          timeoutMs: 6_500,
-          maxTotalMs: 18_000,
-          maxTransientAttempts: 4,
-        }
-      );
+              }),
+            {
+              modelScope: 'gemini-3.1-flash-lite',
+              timeoutMs: 6_500,
+              maxTotalMs: 18_000,
+              maxTransientAttempts: 4,
+            }
+          );
 
-      const rawText = (response.text ?? '[]')
-        .replace(/^```json\s*/i, '')
-        .replace(/^```\s*/i, '')
-        .replace(/```$/i, '')
-        .trim();
-      const parsed = JSON.parse(rawText) as Array<{
-        id: string;
-        headlineFa?: string;
-        summaryFa?: string;
-      }>;
+          const rawText = (response.text ?? '[]')
+            .replace(/^```json\s*/i, '')
+            .replace(/^```\s*/i, '')
+            .replace(/```$/i, '')
+            .trim();
+          const parsed = JSON.parse(rawText) as Array<{
+            id: string;
+            headlineFa?: string;
+            summaryFa?: string;
+          }>;
 
-      if (Array.isArray(parsed)) {
-        for (const entry of parsed) {
-          const sourceItem = pendingItems.find((p) => p.id === entry.id);
-          if (sourceItem && entry.headlineFa?.trim()) {
-            translationCache.set(`${sourceItem.id}::${sourceItem.headline}`, {
-              headlineFa: entry.headlineFa.trim(),
-              ...(entry.summaryFa?.trim() ? { summaryFa: entry.summaryFa.trim() } : {}),
-            });
+          if (Array.isArray(parsed)) {
+            for (const entry of parsed) {
+              const sourceItem = remaining.find((p) => p.id === entry.id);
+              if (sourceItem && entry.headlineFa?.trim()) {
+                translationCache.set(`${sourceItem.id}::${sourceItem.headline}`, {
+                  headlineFa: entry.headlineFa.trim(),
+                  ...(entry.summaryFa?.trim() ? { summaryFa: entry.summaryFa.trim() } : {}),
+                });
+              }
+            }
+            saveTranslationCacheToDisk();
+            merged = mergeNewsTranslations(merged, parsed);
+            remaining = merged.filter((m) => !m.headlineFa);
+          }
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          if (msg.includes('429') || msg.includes('RESOURCE_EXHAUSTED')) {
+            translationCooldownUntil = Date.now() + 15 * 60 * 1000;
           }
         }
-        saveTranslationCacheToDisk();
-        merged = mergeNewsTranslations(merged, parsed);
       }
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      if (msg.includes('429') || msg.includes('RESOURCE_EXHAUSTED')) {
-        translationCooldownUntil = Date.now() + 15 * 60 * 1000;
-      } else {
-        console.info('News Persian translation deferred; showing English headlines.');
+
+      if (remaining.length > 0 && canTryGpt) {
+        try {
+          const gptTranslations = await translateNewsWithGpt(remaining);
+          if (gptTranslations.length > 0) {
+            for (const entry of gptTranslations) {
+              const sourceItem = remaining.find((p) => p.id === entry.id);
+              if (sourceItem && entry.headlineFa?.trim()) {
+                translationCache.set(`${sourceItem.id}::${sourceItem.headline}`, {
+                  headlineFa: entry.headlineFa.trim(),
+                  ...(entry.summaryFa?.trim() ? { summaryFa: entry.summaryFa.trim() } : {}),
+                });
+              }
+            }
+            saveTranslationCacheToDisk();
+            merged = mergeNewsTranslations(merged, gptTranslations);
+            runtimeStore.recordApiSuccess('GPT');
+          }
+        } catch (gptErr) {
+          const gptMsg = gptErr instanceof Error ? gptErr.message : 'GPT translation fallback failed.';
+          runtimeStore.recordApiError('GPT', gptMsg, 'error');
+        }
       }
+    } catch {
+      console.info('News Persian translation deferred; showing English headlines.');
     } finally {
       inFlightTranslation = null;
     }

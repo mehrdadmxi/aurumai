@@ -1,11 +1,12 @@
 import type { Language } from '../types.ts';
 
 function extractErrorCode(err: unknown): string | null {
+  const codePattern =
+    /auth\/[a-z0-9-]+|permission-denied|unavailable|failed-precondition|redirect_uri_mismatch|access_denied|org_internal|admin_policy_enforced/i;
+
   if (!err || typeof err !== 'object') {
     if (typeof err === 'string') {
-      const m = err.match(
-        /auth\/[a-z0-9-]+|permission-denied|unavailable|failed-precondition|redirect_uri_mismatch/i
-      );
+      const m = err.match(codePattern);
       return m ? m[0].toLowerCase() : null;
     }
     return null;
@@ -21,9 +22,7 @@ function extractErrorCode(err: unknown): string | null {
     try {
       const parsed = JSON.parse(record.message) as { error?: unknown };
       if (typeof parsed.error === 'string') {
-        const innerMatch = parsed.error.match(
-          /auth\/[a-z0-9-]+|permission-denied|unavailable|failed-precondition|redirect_uri_mismatch/i
-        );
+        const innerMatch = parsed.error.match(codePattern);
         if (innerMatch) return innerMatch[0].toLowerCase();
         if (parsed.error.toLowerCase().includes('missing or insufficient permissions')) {
           return 'permission-denied';
@@ -33,9 +32,7 @@ function extractErrorCode(err: unknown): string | null {
       // Not JSON
     }
 
-    const msgMatch = record.message.match(
-      /auth\/[a-z0-9-]+|permission-denied|unavailable|failed-precondition|redirect_uri_mismatch/i
-    );
+    const msgMatch = record.message.match(codePattern);
     if (msgMatch) return msgMatch[0].toLowerCase();
     if (record.message.toLowerCase().includes('missing or insufficient permissions')) {
       return 'permission-denied';
@@ -63,10 +60,22 @@ export function formatFirebaseAuthError(
       : `OAuth redirect URI mismatch. Add ${expectedRedirectUri} to Authorized redirect URIs and https://${safeHost} to Authorized JavaScript origins in Google Cloud Console.`;
   }
 
+  if (code === 'access_denied' || code === 'admin_policy_enforced') {
+    return language === 'fa'
+      ? 'دسترسی OAuth توسط کاربر لغو شد یا اپلیکیشن هنوز در حالت Testing / نیازمند تایید جیمیل است (access_denied). برای استفاده عمومی از ورود عادی (پروفایل)، کافی است در Google Auth Platform فقط دسترسی‌های email و profile را نگه دارید و Publish app را بزنید.'
+      : 'OAuth access was denied or restricted (access_denied). Make sure Audience is set to Published for public sign-in, or remove restricted Gmail scopes from Google Auth Platform Data Access if you have not completed Gmail verification.';
+  }
+
+  if (code === 'org_internal') {
+    return language === 'fa'
+      ? 'نوع دسترسی OAuth روی Internal تنظیم شده است (org_internal). در Google Auth Platform → Audience گزینه External (و سپس Publish app) را انتخاب کنید.'
+      : 'OAuth User Type is set to Internal (org_internal). Switch to External and click Publish app in Google Auth Platform → Audience.';
+  }
+
   if (code === 'auth/popup-closed-by-user') {
     return language === 'fa'
-      ? 'پنجره ورود گوگل قبل از تکمیل بسته شد. لطفاً دوباره روی دکمه ورود کلیک کنید.'
-      : 'Google sign-in popup was closed before completing. Please try again.';
+      ? 'پنجره ورود گوگل قبل از تکمیل بسته شد (یا ارتباط پاپ‌آپ با مرورگر قطع شد). لطفاً دوباره کلیک کنید یا از دکمه «ورود با تغییر مسیر مرورگر (بدون Popup)» استفاده نمایید.'
+      : 'Google sign-in popup closed before completing (or lost opener connection). Please try again or use "Sign in with Browser Redirect (No Popup)".';
   }
 
   if (code === 'auth/popup-blocked') {
@@ -127,6 +136,18 @@ export function formatFirebaseAuthError(
     return language === 'fa'
       ? `خطای داخلی ارتباط با سرویس احراز هویت گوگل/فایربیس (${code}). لطفاً دسترسی شبکه به Google/Firebase را بررسی کرده و دوباره تلاش کنید.`
       : `Internal Google/Firebase authentication error (${code}). Please check network access to Google/Firebase and try again.`;
+  }
+
+  if (code === 'auth/unverified-email') {
+    return language === 'fa'
+      ? 'ورود گوگل انجام شد، اما ایمیل این حساب گوگل تاییدشده نیست (auth/unverified-email). برای ذخیره ابری در Cloud Firestore، ایمیل حساب باید تاییدشده باشد.'
+      : 'Google sign-in completed, but this account email is not verified (auth/unverified-email). A verified email is required to sync Cloud Firestore profile data.';
+  }
+
+  if (code === 'auth/user-disabled') {
+    return language === 'fa'
+      ? 'این حساب کاربری در Firebase Authentication غیرفعال شده است (auth/user-disabled).'
+      : 'This user account has been disabled in Firebase Authentication (auth/user-disabled).';
   }
 
   if (code === 'permission-denied') {

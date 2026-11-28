@@ -1,6 +1,7 @@
 import dotenv from 'dotenv';
-dotenv.config({ override: true });
+dotenv.config();
 import express, { type NextFunction, type Request, type Response } from 'express';
+import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
@@ -9,6 +10,7 @@ import {
   verifyAdminCredentials,
   verifyAdminSessionToken,
 } from './src/lib/adminAuth.ts';
+import { retryWithBackoff, TransientHttpStatusError } from './src/lib/retry.ts';
 import { filterXauusdTradingViewUrls } from './src/lib/tradingRules.ts';
 import type { AdminOverviewPayload, Language } from './src/types.ts';
 import { getApifyStatus, runApifySupplementarySync } from './server/apifyService.ts';
@@ -16,9 +18,35 @@ import { runtimeStore } from './server/config.ts';
 import { runMultiTimeframeAnalysis, type UploadedChartInput } from './server/geminiAnalysis.ts';
 import { fetchGoldReferencePrice, getSessionGoldTicks } from './server/goldApi.ts';
 import { fetchMacroGoldNews } from './server/newsService.ts';
+import {
+  getGptApiKeys,
+  getGptModelName,
+  getGptPoolMaskedSummary,
+  reviewAnalysisWithGpt,
+} from './server/openaiService.ts';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const PORT = 3000;
+
+function resolveListenPort(): number {
+  const args = process.argv.slice(2);
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = args[i];
+    if (arg === '--port' && args[i + 1]) {
+      const parsed = Number(args[i + 1]);
+      if (Number.isFinite(parsed) && parsed > 0) return parsed;
+    } else if (arg.startsWith('--port=')) {
+      const parsed = Number(arg.slice('--port='.length));
+      if (Number.isFinite(parsed) && parsed > 0) return parsed;
+    }
+  }
+  if (process.env.NGINX_PORT && process.env.PORT === process.env.NGINX_PORT) {
+    const appPort = Number(process.env.DEFAULT_APP_PORT);
+    if (Number.isFinite(appPort) && appPort > 0) return appPort;
+  }
+  return Number(process.env.PORT) || 3000;
+}
+
+const PORT = resolveListenPort();
 
 // Simple in-memory request throttler per IP
 const rateLimitBuckets = new Map<string, { count: number; resetAt: number }>();
@@ -73,12 +101,251 @@ async function adminGuard(req: Request, res: Response, next: NextFunction) {
   next();
 }
 
-async function createServer() {
+const HOP_BY_HOP_REQ_HEADERS = new Set([
+  'host',
+  'connection',
+  'content-length',
+  'accept-encoding',
+  'x-forwarded-host',
+  'x-forwarded-proto',
+  'x-forwarded-for',
+  'x-real-ip',
+]);
+
+const HOP_BY_HOP_RES_HEADERS = new Set([
+  'connection',
+  'content-encoding',
+  'content-length',
+  'transfer-encoding',
+]);
+
+function resolveFirebaseProxyUpstream(): string {
+  const explicit = (process.env.FIREBASE_AUTH_UPSTREAM || '').trim();
+  if (explicit) {
+    return explicit.replace(/^https?:\/\//i, '').replace(/\/.*$/, '');
+  }
+  try {
+    const raw = fs.readFileSync(path.resolve(__dirname, 'firebase-applet-config.json'), 'utf8');
+    const cfg = JSON.parse(raw) as { projectId?: string; authDomain?: string };
+    const authDomain = (cfg.authDomain || '').trim();
+    if (authDomain.endsWith('.firebaseapp.com') || authDomain.endsWith('.web.app')) {
+      return authDomain;
+    }
+    if (cfg.projectId) {
+      return `${cfg.projectId}.firebaseapp.com`;
+    }
+  } catch {
+    // Fallback below
+  }
+  return 'aurumai-8f355.firebaseapp.com';
+}
+
+function resolveRequestOrigin(req: Request): string {
+  const forwardedProto = req.get('x-forwarded-proto')?.split(',')[0]?.trim();
+  const proto = forwardedProto || req.protocol || 'https';
+  const forwardedHost = req.get('x-forwarded-host')?.split(',')[0]?.trim();
+  const host = forwardedHost || req.get('host') || `127.0.0.1:${PORT}`;
+  return `${proto}://${host}`;
+}
+
+function rewriteGoogleProxyScript(
+  script: string,
+  origin: string,
+  mode: 'firebase-auth' | 'gapi'
+): string {
+  if (mode === 'gapi') {
+    return script.replace(/https:\/\/apis\.google\.com/g, `${origin}/__/gapi`);
+  }
+  return script
+    .replace(
+      /https:\/\/www\.googleapis\.com\/identitytoolkit\//g,
+      `${origin}/__/gapis/identitytoolkit/`
+    )
+    .replace(/https:\/\/identitytoolkit\.googleapis\.com\//g, `${origin}/__/idtk/`)
+    .replace(/https:\/\/securetoken\.googleapis\.com\//g, `${origin}/__/stkn/`)
+    .replace(/https:\/\/apis\.google\.com/g, `${origin}/__/gapi`);
+}
+
+function readRawRequestBody(req: Request): Promise<Buffer> {
+  return new Promise((resolve, reject) => {
+    const chunks: Buffer[] = [];
+    req.on('data', (chunk: Buffer | string) => {
+      chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+    });
+    req.on('end', () => resolve(Buffer.concat(chunks)));
+    req.on('error', reject);
+  });
+}
+
+async function proxyUpstreamRequest(
+  req: Request,
+  res: Response,
+  targetUrl: URL,
+  scriptRewriteMode?: 'firebase-auth' | 'gapi',
+  errorLabel = 'upstream service'
+): Promise<void> {
+  try {
+    const headers = new Headers();
+    for (const [key, value] of Object.entries(req.headers)) {
+      if (!value || HOP_BY_HOP_REQ_HEADERS.has(key.toLowerCase())) continue;
+      headers.set(key, Array.isArray(value) ? value.join(', ') : value);
+    }
+
+    const hasBody = req.method !== 'GET' && req.method !== 'HEAD';
+    const rawBody = hasBody ? await readRawRequestBody(req) : undefined;
+    const isIdempotentMethod = req.method === 'GET' || req.method === 'HEAD';
+
+    const { upstreamRes, buffer } = await retryWithBackoff(
+      async () => {
+        const response = await fetch(targetUrl.toString(), {
+          method: req.method,
+          headers,
+          body: rawBody && rawBody.length > 0 ? new Uint8Array(rawBody) : undefined,
+          redirect: 'manual',
+          signal: AbortSignal.timeout(15_000),
+        });
+        if (response.status === 502 || response.status === 503 || response.status === 504) {
+          throw new TransientHttpStatusError(
+            `${errorLabel} returned HTTP ${response.status}`,
+            response.status
+          );
+        }
+        const payloadBuffer = Buffer.from(await response.arrayBuffer());
+        return { upstreamRes: response, buffer: payloadBuffer };
+      },
+      {
+        maxAttempts: isIdempotentMethod ? 3 : 2,
+        baseDelayMs: 220,
+        maxDelayMs: 1200,
+        operationName: `proxy:${errorLabel}`,
+        onRetry: ({ attempt, maxAttempts, delayMs, error }) => {
+          console.warn(
+            `[auth-proxy] Retrying ${req.method} ${req.path} -> ${errorLabel} (attempt ${attempt}/${maxAttempts}, delay ${delayMs}ms):`,
+            error instanceof Error ? error.message : String(error)
+          );
+        },
+      }
+    );
+
+    res.status(upstreamRes.status);
+    const setCookies =
+      typeof upstreamRes.headers.getSetCookie === 'function'
+        ? upstreamRes.headers.getSetCookie()
+        : [];
+    for (const [key, value] of upstreamRes.headers.entries()) {
+      const lower = key.toLowerCase();
+      if (HOP_BY_HOP_RES_HEADERS.has(lower) || (lower === 'set-cookie' && setCookies.length > 0)) {
+        continue;
+      }
+      res.setHeader(key, value);
+    }
+    if (setCookies.length > 0) {
+      res.setHeader('Set-Cookie', setCookies);
+    }
+
+    const contentType = (upstreamRes.headers.get('content-type') || '').toLowerCase();
+    if (contentType.includes('text/html')) {
+      res.setHeader('Cross-Origin-Opener-Policy', 'same-origin-allow-popups');
+    }
+
+    if (scriptRewriteMode && contentType.includes('javascript')) {
+      const rewritten = rewriteGoogleProxyScript(
+        buffer.toString('utf8'),
+        resolveRequestOrigin(req),
+        scriptRewriteMode
+      );
+      res.setHeader('Cache-Control', 'private, max-age=300');
+      res.setHeader('Vary', 'Host, X-Forwarded-Host, X-Forwarded-Proto');
+      res.send(rewritten);
+      return;
+    }
+
+    res.send(buffer);
+  } catch (error) {
+    if (error instanceof TransientHttpStatusError) {
+      console.error(
+        `Proxy gateway error (${errorLabel}) [${req.method} ${req.path}]: HTTP ${error.status}`
+      );
+      res.status(error.status).send(`Bad Gateway: ${errorLabel} returned HTTP ${error.status}.`);
+      return;
+    }
+    console.error(
+      `Proxy error (${errorLabel}) [${req.method} ${req.path}]:`,
+      error instanceof Error ? error.message : error
+    );
+    res.status(502).send(`Bad Gateway: failed to reach ${errorLabel}.`);
+  }
+}
+
+export async function createExpressApp(options?: { mountVite?: boolean }) {
   const app = express();
+  app.set('trust proxy', 1);
+  const firebaseProxyUpstream = resolveFirebaseProxyUpstream();
+
   app.use((_req, res, next) => {
     res.setHeader('Cross-Origin-Opener-Policy', 'same-origin-allow-popups');
     next();
   });
+
+  // Same-origin Firebase Auth & Hosting helper proxy (avoids direct *.firebaseapp.com timeouts)
+  app.all(['/__/auth', '/__/auth/*', '/__/firebase', '/__/firebase/*'], async (req, res) => {
+    try {
+      const targetUrl = new URL(req.originalUrl, `https://${firebaseProxyUpstream}`);
+      const scriptMode = req.path.startsWith('/__/auth') ? 'firebase-auth' : undefined;
+      await proxyUpstreamRequest(req, res, targetUrl, scriptMode, 'Firebase auth helper upstream');
+    } catch {
+      res.status(400).send('Bad Request: invalid Firebase proxy path.');
+    }
+  });
+
+  // Same-origin proxies for Google Auth REST & GAPI endpoints used by Firebase Auth SDK & helper scripts
+  const googleAuthEndpointProxies: Array<{
+    prefix: string;
+    upstreamOrigin: string;
+    label: string;
+    scriptRewriteMode?: 'gapi';
+  }> = [
+    {
+      prefix: '/__/idtk',
+      upstreamOrigin: 'https://identitytoolkit.googleapis.com',
+      label: 'Google Identity Toolkit API',
+    },
+    {
+      prefix: '/__/stkn',
+      upstreamOrigin: 'https://securetoken.googleapis.com',
+      label: 'Google Secure Token API',
+    },
+    {
+      prefix: '/__/gapis',
+      upstreamOrigin: 'https://www.googleapis.com',
+      label: 'Google APIs Identity Endpoint',
+    },
+    {
+      prefix: '/__/gapi',
+      upstreamOrigin: 'https://apis.google.com',
+      label: 'Google API Loader',
+      scriptRewriteMode: 'gapi',
+    },
+  ];
+
+  for (const proxyCfg of googleAuthEndpointProxies) {
+    app.all([proxyCfg.prefix, `${proxyCfg.prefix}/*`], async (req, res) => {
+      try {
+        const strippedPath = req.originalUrl.slice(proxyCfg.prefix.length) || '/';
+        const targetUrl = new URL(strippedPath, proxyCfg.upstreamOrigin);
+        await proxyUpstreamRequest(
+          req,
+          res,
+          targetUrl,
+          proxyCfg.scriptRewriteMode,
+          proxyCfg.label
+        );
+      } catch {
+        res.status(400).send(`Bad Request: invalid proxy path for ${proxyCfg.label}.`);
+      }
+    });
+  }
+
   app.use(express.json({ limit: '48mb' }));
 
   // Health Check
@@ -148,10 +415,12 @@ async function createServer() {
     const body = req.body as {
       charts?: UploadedChartInput[];
       language?: Language;
+      skipGptReview?: boolean;
     };
 
     const language: Language = body?.language === 'en' ? 'en' : 'fa';
     const charts = body?.charts || [];
+    const skipGptReview = Boolean(body?.skipGptReview);
 
     // Stream NDJSON stages so frontend shows real backend progress
     res.setHeader('Content-Type', 'application/x-ndjson; charset=utf-8');
@@ -184,6 +453,7 @@ async function createServer() {
       const report = await runMultiTimeframeAnalysis({
         charts,
         language,
+        skipGptReview,
         callbacks: {
           onStage: (stage, totalStages, stageKey, message) => {
             writeEvent({
@@ -210,6 +480,97 @@ async function createServer() {
       if (!res.writableEnded) res.end();
     } finally {
       clearInterval(heartbeat);
+    }
+  });
+
+  // Safe GPT Secondary Validation Status & Endpoint (no API keys exposed)
+  app.get('/api/analyze/gpt-status', (_req, res) => {
+    const summary = getGptPoolMaskedSummary();
+    res.json({
+      configured: summary.configured,
+      model: summary.model,
+    });
+  });
+
+  app.post('/api/analyze/gpt-validate', throttleMiddleware(15, 60_000), async (req, res) => {
+    const body = (req.body || {}) as {
+      language?: Language;
+      report?: {
+        decision?: string;
+        marketDirection?: string;
+        goldReferencePrice?: number | null;
+        tradingPlan?: {
+          entryPrice?: number | null;
+          stopLoss?: number | null;
+          takeProfit1?: number | null;
+          riskToRewardRatio?: number | null;
+        };
+        analysis1H?: { mainTrend?: string };
+        analysis15M?: { bosChochMss?: string };
+        analysis5M?: { entryConfirmation?: string };
+        fundamentalContext?: { relevantEvents?: string };
+      };
+    };
+
+    if (!body.report || typeof body.report !== 'object' || !body.report.decision) {
+      res.status(400).json({
+        error: 'Valid analysis report payload is required for GPT secondary validation.',
+        code: 'INVALID_REQUEST',
+      });
+      return;
+    }
+
+    if (getGptApiKeys().length === 0) {
+      res.json({
+        ok: false,
+        configured: false,
+        alignmentConfirmed: false,
+        verificationNote: '',
+        riskAdvisory: '',
+        error: 'OpenAI-compatible GPT service is not configured in server secrets.',
+      });
+      return;
+    }
+
+    const language: Language = body.language === 'en' ? 'en' : 'fa';
+    const plan = body.report.tradingPlan || {};
+    const numOrNull = (val: unknown): number | null =>
+      typeof val === 'number' && Number.isFinite(val) ? val : null;
+
+    try {
+      const review = await reviewAnalysisWithGpt({
+        language,
+        decision: String(body.report.decision || 'NO TRADE'),
+        marketDirection: String(body.report.marketDirection || ''),
+        entryPrice: numOrNull(plan.entryPrice),
+        stopLoss: numOrNull(plan.stopLoss),
+        takeProfit1: numOrNull(plan.takeProfit1),
+        rrRatio: numOrNull(plan.riskToRewardRatio),
+        goldReferencePrice: numOrNull(body.report.goldReferencePrice),
+        newsSummary: String(body.report.fundamentalContext?.relevantEvents || 'Unavailable').slice(0, 400),
+        timeframeSummary: `1H: ${String(body.report.analysis1H?.mainTrend || '')} | 15M: ${String(body.report.analysis15M?.bosChochMss || '')} | 5M: ${String(body.report.analysis5M?.entryConfirmation || '')}`,
+      });
+      runtimeStore.recordApiSuccess('GPT');
+      res.json({
+        ok: true,
+        configured: true,
+        model: getGptModelName(),
+        alignmentConfirmed: review.alignmentConfirmed,
+        verificationNote: review.verificationNote,
+        riskAdvisory: review.riskAdvisory,
+      });
+    } catch (gptErr) {
+      const msg = gptErr instanceof Error ? gptErr.message : 'GPT secondary validation failed.';
+      runtimeStore.recordApiError('GPT', msg, 'error');
+      res.json({
+        ok: false,
+        configured: true,
+        model: getGptModelName(),
+        alignmentConfirmed: false,
+        verificationNote: '',
+        riskAdvisory: '',
+        error: msg,
+      });
     }
   });
 
@@ -337,8 +698,20 @@ async function createServer() {
     });
   });
 
+  // Public legal pages and downloadable 120x120 brand logo for OAuth Branding setup
+  app.get(['/privacy', '/privacy/'], (_req, res) => {
+    res.sendFile(path.resolve(__dirname, 'public', 'privacy', 'index.html'));
+  });
+  app.get(['/terms', '/terms/'], (_req, res) => {
+    res.sendFile(path.resolve(__dirname, 'public', 'terms', 'index.html'));
+  });
+  app.get('/download-logo', (_req, res) => {
+    res.download(path.resolve(__dirname, 'public', 'aurum-logo-120.png'), 'aurum-logo-120.png');
+  });
+
   // Mount Vite middleware in development or serve built dist in production
-  if (process.env.NODE_ENV !== 'production') {
+  const shouldMountVite = options?.mountVite ?? process.env.NODE_ENV !== 'production';
+  if (shouldMountVite) {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
       server: { middlewareMode: true },
@@ -347,18 +720,33 @@ async function createServer() {
     app.use(vite.middlewares);
   } else {
     const distDir = path.resolve(__dirname, 'dist');
+    const distIndexPath = path.join(distDir, 'index.html');
     app.use(express.static(distDir));
     app.get('*', (_req, res) => {
-      res.sendFile(path.join(distDir, 'index.html'));
+      if (!fs.existsSync(distIndexPath)) {
+        res.status(503).send('Production bundle not built yet. Run "npm run build" first.');
+        return;
+      }
+      res.sendFile(distIndexPath);
     });
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
-    console.log(`Aurum AI server listening on http://0.0.0.0:${PORT}`);
-  });
+  return app;
 }
 
-createServer().catch((err) => {
-  console.error('Failed to start Aurum AI server:', err instanceof Error ? err.message : err);
-  process.exit(1);
-});
+const isEntrypoint =
+  Boolean(process.argv[1]) &&
+  path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+
+if (isEntrypoint) {
+  createExpressApp()
+    .then((app) => {
+      app.listen(PORT, '0.0.0.0', () => {
+        console.log(`Aurum AI server listening on http://0.0.0.0:${PORT}`);
+      });
+    })
+    .catch((err) => {
+      console.error('Failed to start Aurum AI server:', err instanceof Error ? err.message : err);
+      process.exit(1);
+    });
+}

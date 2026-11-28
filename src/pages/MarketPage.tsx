@@ -162,7 +162,7 @@ export function MarketPage({
           </div>
         </div>
 
-        {apify?.lastError && (
+        {apify?.configured && apify?.lastError && (
           <div className="p-3 rounded-lg bg-amber-950/35 border border-amber-500/30 text-xs text-amber-200 flex items-center gap-2">
             <RefreshCw className="w-3.5 h-3.5 shrink-0" />
             <span>{apify.lastError}</span>

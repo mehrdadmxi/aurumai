@@ -19,6 +19,11 @@ import {
 } from '../src/lib/tradingRules.ts';
 import { runtimeStore } from './config.ts';
 import { executeWithGeminiKeyPool, getGeminiApiKeys } from './geminiPool.ts';
+import {
+  analyzeChartsWithGpt,
+  getGptApiKeys,
+  reviewAnalysisWithGpt,
+} from './openaiService.ts';
 import { fetchGoldReferencePrice } from './goldApi.ts';
 import { getApifyStatus, runApifySupplementarySync } from './apifyService.ts';
 import { fetchMacroGoldNews } from './newsService.ts';
@@ -264,8 +269,9 @@ export async function runMultiTimeframeAnalysis(params: {
   charts: UploadedChartInput[];
   language: Language;
   callbacks: AnalyzeWorkflowCallbacks;
+  skipGptReview?: boolean;
 }): Promise<AnalysisReport> {
-  const { charts, language, callbacks } = params;
+  const { charts, language, callbacks, skipGptReview = false } = params;
   const totalStages = 7;
   const analysisId = `aurum-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`;
 
@@ -314,7 +320,9 @@ export async function runMultiTimeframeAnalysis(params: {
     });
   }
 
-  if (getGeminiApiKeys().length === 0) {
+  const hasGemini = getGeminiApiKeys().length > 0;
+  const hasGpt = getGptApiKeys().length > 0;
+  if (!hasGemini && !hasGpt) {
     runtimeStore.recordApiError(
       'Gemini',
       'GEMINI_API_KEY / GEMINI_API_KEYS is not configured in environment secrets.',
@@ -322,7 +330,7 @@ export async function runMultiTimeframeAnalysis(params: {
     );
     throw Object.assign(
       new Error(
-        'Gemini Vision service is not configured (missing GEMINI_API_KEY in server secrets).'
+        'AI Vision service is not configured (missing GEMINI_API_KEY and OPENAI_API_KEY in server secrets).'
       ),
       { code: 'GEMINI_NOT_CONFIGURED' }
     );
@@ -444,7 +452,13 @@ Execution Checklist:
       : 'Evaluating 5M entry confirmation and candlestick triggers...'
   );
 
+  const toDataUrl = (chart: UploadedChartInput) =>
+    chart.base64.startsWith('data:')
+      ? chart.base64
+      : `data:${chart.mimeType};base64,${chart.base64}`;
+
   let parsedRaw: Record<string, unknown>;
+  let usedGptPrimary = false;
   try {
     const sharedParts = [
       {
@@ -505,32 +519,69 @@ Execution Checklist:
         }
       );
 
-    let response;
-    try {
-      response = await runWithModel('gemini-3-flash-preview', ThinkingLevel.LOW, 18_000, {
-        maxTotalMs: 32_000,
-        maxTransientAttempts: 3,
-      });
-    } catch (primaryErr) {
-      const primaryMsg = primaryErr instanceof Error ? primaryErr.message : String(primaryErr || '');
-      if (classifyGeminiRetryAction(primaryMsg) === 'fatal' && !primaryMsg.includes('404')) {
-        throw primaryErr;
+    let geminiFailure: unknown = null;
+    let parsedFromGemini: Record<string, unknown> | null = null;
+
+    if (hasGemini) {
+      try {
+        let response;
+        try {
+          response = await runWithModel('gemini-3.1-flash-lite', ThinkingLevel.MEDIUM, 22_000, {
+            maxTotalMs: 36_000,
+            maxTransientAttempts: 4,
+          });
+        } catch (primaryErr) {
+          const primaryMsg = primaryErr instanceof Error ? primaryErr.message : String(primaryErr || '');
+          if (classifyGeminiRetryAction(primaryMsg) === 'fatal' && !primaryMsg.includes('404')) {
+            throw primaryErr;
+          }
+          response = await runWithModel('gemini-4-hydrogen', ThinkingLevel.LOW, 28_000, {
+            maxTotalMs: 45_000,
+          });
+        }
+
+        const jsonText = (response.text ?? '').trim();
+        if (!jsonText) {
+          throw new Error('Gemini returned an empty analysis response.');
+        }
+        parsedFromGemini = JSON.parse(jsonText) as Record<string, unknown>;
+        runtimeStore.recordApiSuccess('Gemini');
+      } catch (gemErr) {
+        geminiFailure = gemErr;
+        const gemMsg = gemErr instanceof Error ? gemErr.message : 'Gemini Vision request failed.';
+        runtimeStore.recordApiError('Gemini', formatGeminiErrorMessage(gemMsg, language), 'error');
       }
-      response = await runWithModel('gemini-3.1-flash-lite', ThinkingLevel.MEDIUM, 25_000, {
-        maxTotalMs: 45_000,
-      });
     }
 
-    const jsonText = (response.text ?? '').trim();
-    if (!jsonText) {
-      throw new Error('Gemini returned an empty analysis response.');
+    if (parsedFromGemini) {
+      parsedRaw = parsedFromGemini;
+    } else if (hasGpt) {
+      try {
+        parsedRaw = await analyzeChartsWithGpt({
+          charts: [
+            { timeframe: '1H', mimeType: chart1H.mimeType, dataUrl: toDataUrl(chart1H) },
+            { timeframe: '15M', mimeType: chart15M.mimeType, dataUrl: toDataUrl(chart15M) },
+            { timeframe: '5M', mimeType: chart5M.mimeType, dataUrl: toDataUrl(chart5M) },
+          ],
+          systemInstruction: GEMINI_SYSTEM_INSTRUCTION,
+          userPrompt,
+        });
+        usedGptPrimary = true;
+        runtimeStore.recordApiSuccess('GPT');
+      } catch (gptErr) {
+        const gptMsg = gptErr instanceof Error ? gptErr.message : 'GPT Vision fallback failed.';
+        runtimeStore.recordApiError('GPT', gptMsg, 'error');
+        throw geminiFailure || gptErr;
+      }
+    } else {
+      throw geminiFailure || new Error('No AI analysis provider succeeded.');
     }
-    parsedRaw = JSON.parse(jsonText) as Record<string, unknown>;
-    runtimeStore.recordApiSuccess('Gemini');
   } catch (err) {
-    const rawMsg = err instanceof Error ? err.message : 'Gemini Vision request failed.';
+    const rawMsg = err instanceof Error ? err.message : 'AI Vision request failed.';
     const friendly = formatGeminiErrorMessage(rawMsg, language);
-    runtimeStore.recordApiError('Gemini', friendly, 'error');
+    if (!hasGemini) {
+      runtimeStore.recordApiError('GPT', friendly, 'error');
+    }
     runtimeStore.addAnalysisLog({
       id: analysisId,
       createdAt: new Date().toISOString(),
@@ -642,6 +693,49 @@ Execution Checklist:
   const fund = (parsedRaw.fundamentalContext || {}) as Record<string, string>;
   const expl = (parsedRaw.detailedExplanation || {}) as Record<string, string>;
 
+  let gptSecondOpinionNote = '';
+  let gptRiskAdvisory = '';
+  if (!skipGptReview && !usedGptPrimary && hasGpt) {
+    try {
+      const review = await reviewAnalysisWithGpt({
+        language,
+        decision: finalDecision,
+        marketDirection: String(parsedRaw.marketDirection || ''),
+        entryPrice,
+        stopLoss,
+        takeProfit1,
+        rrRatio: validity.rrRatio,
+        goldReferencePrice: goldData.price,
+        newsSummary:
+          newsState.items.length > 0
+            ? newsState.items
+                .slice(0, 3)
+                .map((n) => `${n.headline} (${n.goldImpact})`)
+                .join(' | ')
+            : 'Unavailable',
+        timeframeSummary: `1H: ${String(a1h.mainTrend || '')} | 15M: ${String(a15m.bosChochMss || '')} | 5M: ${String(a5m.entryConfirmation || '')}`,
+      });
+      runtimeStore.recordApiSuccess('GPT');
+      if (review.verificationNote) {
+        const prefix =
+          language === 'fa'
+            ? review.alignmentConfirmed
+              ? 'تاییدیه دوگانه GPT:'
+              : 'یادداشت ریسک GPT:'
+            : review.alignmentConfirmed
+              ? 'GPT Second-Opinion Verified:'
+              : 'GPT Second-Opinion Caution:';
+        gptSecondOpinionNote = `${prefix} ${review.verificationNote}`;
+      }
+      if (review.riskAdvisory) {
+        gptRiskAdvisory = review.riskAdvisory;
+      }
+    } catch (gptErr) {
+      const gptMsg = gptErr instanceof Error ? gptErr.message : 'GPT verification skipped.';
+      runtimeStore.recordApiError('GPT', gptMsg, 'error');
+    }
+  }
+
   const freshness: 'live' | 'cached' | 'unavailable' =
     goldData.price === null ? 'unavailable' : goldData.isCached ? 'cached' : 'live';
 
@@ -730,7 +824,9 @@ Execution Checklist:
           : 'News data is currently unavailable.',
       newsImpact: newsState.providerConfigured ? String(fund.newsImpact || '') : 'N/A',
       usdContext: String(fund.usdContext || (newsState.providerConfigured ? '' : 'N/A')),
-      riskConditions: String(fund.riskConditions || ''),
+      riskConditions: gptRiskAdvisory
+        ? `${String(fund.riskConditions || '')}${fund.riskConditions ? '\n' : ''}${gptRiskAdvisory}`
+        : String(fund.riskConditions || ''),
       newsAvailable: newsState.providerConfigured && newsState.items.length > 0,
     },
     setupInvalidation: String(parsedRaw.setupInvalidation || ''),
@@ -738,7 +834,9 @@ Execution Checklist:
       decisionReason: overrideNotice
         ? `${overrideNotice}\n\n${String(expl.decisionReason || '')}`
         : String(expl.decisionReason || ''),
-      supportingConfirmations: String(expl.supportingConfirmations || ''),
+      supportingConfirmations: gptSecondOpinionNote
+        ? `${String(expl.supportingConfirmations || '')}${expl.supportingConfirmations ? '\n\n' : ''}${gptSecondOpinionNote}`
+        : String(expl.supportingConfirmations || ''),
       timeframeAlignment: String(expl.timeframeAlignment || ''),
       invalidationConditions: String(expl.invalidationConditions || ''),
       priceProximityCheck: String(expl.priceProximityCheck || ''),

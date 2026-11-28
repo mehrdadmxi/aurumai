@@ -12,6 +12,7 @@ import type { AppUser, Language, SubscriptionTier } from '../types.ts';
 import { getT } from '../i18n/translations.ts';
 import {
   type FirebaseUser,
+  getCurrentFirebaseUser,
   resolvedFirebaseAuthDomain,
   signInWithGoogle,
   signInWithGoogleRedirect,
@@ -112,6 +113,25 @@ export function ProfilePage({
       const hostname = typeof window !== 'undefined' ? window.location.hostname : undefined;
       setError(formatFirebaseAuthError(err, language, hostname, resolvedFirebaseAuthDomain));
       setRedirecting(false);
+    }
+  };
+
+  const handleRetrySync = async () => {
+    const current = getCurrentFirebaseUser();
+    if (!current || !onGoogleSignedIn) {
+      await handleGoogleLogin();
+      return;
+    }
+    setError(null);
+    onClearAuthError?.();
+    setSigningIn(true);
+    try {
+      await onGoogleSignedIn(current);
+    } catch (err) {
+      const hostname = typeof window !== 'undefined' ? window.location.hostname : undefined;
+      setError(formatFirebaseAuthError(err, language, hostname, resolvedFirebaseAuthDomain));
+    } finally {
+      setSigningIn(false);
     }
   };
 
@@ -229,12 +249,26 @@ export function ProfilePage({
           </div>
 
           {visibleError && (
-            <p
+            <div
               role="alert"
-              className="text-xs text-amber-200 bg-amber-950/35 border border-amber-500/30 rounded-lg px-3.5 py-2.5 leading-relaxed"
+              className="text-xs text-amber-200 bg-amber-950/35 border border-amber-500/30 rounded-lg px-3.5 py-2.5 leading-relaxed space-y-2"
             >
-              {visibleError}
-            </p>
+              <p>{visibleError}</p>
+              {onGoogleSignedIn && (
+                <button
+                  type="button"
+                  onClick={handleRetrySync}
+                  disabled={signingIn}
+                  className="inline-flex items-center gap-1.5 text-[#F3E5AB] underline font-medium cursor-pointer disabled:opacity-60"
+                >
+                  <span>
+                    {language === 'fa'
+                      ? 'تلاش مجدد همگام‌سازی پروفایل ابری'
+                      : 'Retry Cloud Profile Sync'}
+                  </span>
+                </button>
+              )}
+            </div>
           )}
 
           <div className="flex items-center gap-2 text-xs text-emerald-300 pt-3 border-t border-white/10">
@@ -255,19 +289,35 @@ export function ProfilePage({
               className="text-xs text-rose-300 bg-rose-950/35 border border-rose-500/30 rounded-lg px-3.5 py-2.5 leading-relaxed space-y-2"
             >
               <p>{visibleError}</p>
-              <a
-                href={currentUrl}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="inline-flex items-center gap-1.5 text-[#F3E5AB] underline font-medium"
-              >
-                <ExternalLink className="w-3.5 h-3.5" />
-                <span>
-                  {language === 'fa'
-                    ? 'باز کردن صفحه در تب جدید برای ورود گوگل'
-                    : 'Open app in a new tab for Google Sign-In'}
-                </span>
-              </a>
+              <div className="flex flex-wrap items-center gap-4">
+                <a
+                  href={currentUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center gap-1.5 text-[#F3E5AB] underline font-medium"
+                >
+                  <ExternalLink className="w-3.5 h-3.5" />
+                  <span>
+                    {language === 'fa'
+                      ? 'باز کردن صفحه در تب جدید برای ورود گوگل'
+                      : 'Open app in a new tab for Google Sign-In'}
+                  </span>
+                </a>
+                {!isEmbeddedFrame && (
+                  <button
+                    type="button"
+                    onClick={handleGoogleRedirectLogin}
+                    disabled={signingIn || redirecting}
+                    className="inline-flex items-center gap-1.5 text-[#F3E5AB] underline font-medium cursor-pointer disabled:opacity-60"
+                  >
+                    <span>
+                      {language === 'fa'
+                        ? 'ورود با تغییر مسیر مرورگر (بدون Popup)'
+                        : 'Try redirect sign-in (no popup)'}
+                    </span>
+                  </button>
+                )}
+              </div>
             </div>
           )}
 
@@ -312,6 +362,13 @@ export function ProfilePage({
               </button>
             )}
           </div>
+          {isEmbeddedFrame && (
+            <p className="text-[11px] text-[#9A9891] leading-relaxed">
+              {language === 'fa'
+                ? 'نکته: در پیش‌نمایش داخلی AI Studio، مرورگر ممکن است پنجره ورود گوگل (Popup) را پس از انتخاب حساب ببندد. برای ورود بدون خطا، روی «باز کردن در تب جدید» بزنید.'
+                : 'Tip: Inside the AI Studio embedded preview, Chrome may close the Google popup before completion. Click "Open in New Tab" for seamless sign-in.'}
+            </p>
+          )}
         </section>
       )}
     </div>

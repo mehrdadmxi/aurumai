@@ -43,11 +43,21 @@ async function hmacSha256Hex(secret: string, message: string): Promise<string> {
     .join('');
 }
 
+function generateEphemeralSecret(): string {
+  const bytes = new Uint8Array(32);
+  globalThis.crypto.getRandomValues(bytes);
+  return Array.from(bytes)
+    .map((b) => b.toString(16).padStart(2, '0'))
+    .join('');
+}
+
+const EPHEMERAL_SIGNING_SECRET = generateEphemeralSecret();
+
 function getSigningSecret(env: AdminEnvLike): string {
   return (
     env.ADMIN_SECRET?.trim() ||
     env.ADMIN_PASSWORD?.trim() ||
-    `aurum-hmac-${DEFAULT_ADMIN_PASS_HASH}`
+    EPHEMERAL_SIGNING_SECRET
   );
 }
 
