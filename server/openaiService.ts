@@ -1,5 +1,6 @@
 import type { Language, NewsItem, TimeframeSlot } from '../src/types.ts';
 import { maskSecret, parseApiKeyPool } from '../src/lib/tradingRules.ts';
+import { getEnvVar } from './env.ts';
 
 const DEFAULT_OPENAI_BASE_URL = 'https://api.openai.com/v1';
 const DEFAULT_OPENAI_MODEL = 'gpt-4o-mini';
@@ -52,11 +53,11 @@ export function resolveGptBaseUrl(raw?: string): string {
 }
 
 export function getGptApiKeys(): string[] {
-  return parseApiKeyPool(process.env.OPENAI_API_KEY, process.env.OPENAI_API_KEYS);
+  return parseApiKeyPool(getEnvVar('OPENAI_API_KEY'), getEnvVar('OPENAI_API_KEYS'));
 }
 
 export function getGptModelName(): string {
-  return (process.env.OPENAI_MODEL || '').trim() || DEFAULT_OPENAI_MODEL;
+  return (getEnvVar('OPENAI_MODEL') || '').trim() || DEFAULT_OPENAI_MODEL;
 }
 
 export function clearGptCooldownsForTests(): void {
@@ -78,7 +79,7 @@ export function getGptPoolMaskedSummary(): {
     return !cd || now >= cd.until;
   });
   const model = getGptModelName();
-  const baseUrl = resolveGptBaseUrl(process.env.OPENAI_BASE_URL);
+  const baseUrl = resolveGptBaseUrl(getEnvVar('OPENAI_BASE_URL'));
 
   if (keys.length === 0) {
     return {
@@ -152,7 +153,7 @@ async function callGptChatJson<T>(params: {
     );
   }
 
-  const baseUrl = resolveGptBaseUrl(process.env.OPENAI_BASE_URL);
+  const baseUrl = resolveGptBaseUrl(getEnvVar('OPENAI_BASE_URL'));
   const endpoint = `${baseUrl}/chat/completions`;
   const model = getGptModelName();
   const timeoutMs = params.timeoutMs ?? 20_000;

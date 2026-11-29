@@ -862,10 +862,15 @@ export async function createExpressApp(options?: { mountVite?: boolean }) {
   });
 
   // Mount Vite middleware in development or serve built dist in production
+  const distDir = path.resolve(__dirname, 'dist');
+  const distIndexPath = path.join(distDir, 'index.html');
+  const isRunningUnderTsx = process.execArgv.some((arg) => arg.includes('tsx'));
   const isStartLifecycle = process.env.npm_lifecycle_event === 'start';
-  const shouldMountVite =
-    options?.mountVite ??
-    (process.env.NODE_ENV !== 'production' && !isStartLifecycle);
+  const isProductionRuntime =
+    process.env.NODE_ENV === 'production' ||
+    isStartLifecycle ||
+    (!isRunningUnderTsx && fs.existsSync(distIndexPath));
+  const shouldMountVite = options?.mountVite ?? !isProductionRuntime;
   if (shouldMountVite) {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
@@ -874,8 +879,6 @@ export async function createExpressApp(options?: { mountVite?: boolean }) {
     });
     app.use(vite.middlewares);
   } else {
-    const distDir = path.resolve(__dirname, 'dist');
-    const distIndexPath = path.join(distDir, 'index.html');
     app.use(express.static(distDir));
     app.get('*', (_req, res) => {
       if (!fs.existsSync(distIndexPath)) {

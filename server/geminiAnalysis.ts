@@ -1,5 +1,4 @@
-import { ThinkingLevel, Type } from '@google/genai';
-import crypto from 'node:crypto';
+import { ThinkingLevel, Type } from '@google/genai/web';
 import type {
   AnalysisReport,
   ChartInspectionResult,
@@ -18,6 +17,7 @@ import {
   validateImageFileMeta,
 } from '../src/lib/tradingRules.ts';
 import { runtimeStore } from './config.ts';
+import { getEnvVar } from './env.ts';
 import { executeWithGeminiKeyPool, getGeminiApiKeys } from './geminiPool.ts';
 import {
   analyzeChartsWithGpt,
@@ -273,7 +273,10 @@ export async function runMultiTimeframeAnalysis(params: {
 }): Promise<AnalysisReport> {
   const { charts, language, callbacks, skipGptReview = false } = params;
   const totalStages = 7;
-  const analysisId = `aurum-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`;
+  const randomBytes = new Uint8Array(3);
+  globalThis.crypto.getRandomValues(randomBytes);
+  const randomSuffix = Array.from(randomBytes, (b) => b.toString(16).padStart(2, '0')).join('');
+  const analysisId = `aurum-${Date.now()}-${randomSuffix}`;
 
   // STAGE 1: Validate all three uploaded chart images
   callbacks.onStage(
@@ -362,9 +365,10 @@ export async function runMultiTimeframeAnalysis(params: {
       new Promise<T>((resolve) => setTimeout(() => resolve(fallback), ms)),
     ]);
 
+  const newsKey = getEnvVar('NEWS_API_KEY')?.trim() || '';
   const fallbackNews: NewsFeedState = {
-    providerConfigured: Boolean(process.env.NEWS_API_KEY?.trim()),
-    providerName: process.env.NEWS_API_KEY?.trim()?.startsWith('pub_') ? 'NewsData.io' : 'NewsAPI',
+    providerConfigured: Boolean(newsKey),
+    providerName: newsKey.startsWith('pub_') ? 'NewsData.io' : 'NewsAPI',
     status: 'disconnected',
     lastFetchedAt: null,
     error: 'Timed out waiting for news feed.',

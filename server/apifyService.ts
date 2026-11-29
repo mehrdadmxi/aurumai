@@ -1,11 +1,12 @@
 import type { ApifyStatusPayload } from '../src/types.ts';
 import { resolveApifyToken } from '../src/lib/tradingRules.ts';
+import { getEnvVar } from './env.ts';
 import { runtimeStore } from './config.ts';
 
 export const APIFY_ACTOR_ID = 'hOfycUMuUpaFZvG7a';
 
 function getConfiguredApifyToken(): string {
-  return resolveApifyToken(process.env.APIFY_API_TOKEN, process.env.GOLDAPI_API_KEY);
+  return resolveApifyToken(getEnvVar('APIFY_API_TOKEN'), getEnvVar('GOLDAPI_API_KEY'));
 }
 
 let lastApifyState: Omit<ApifyStatusPayload, 'xauusdSources'> = {

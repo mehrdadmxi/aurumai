@@ -1,5 +1,4 @@
-import { ThinkingLevel, Type } from '@google/genai';
-import fs from 'node:fs';
+import { ThinkingLevel, Type } from '@google/genai/web';
 import type { Language, NewsFeedState, NewsItem } from '../src/types.ts';
 import {
   mergeNewsTranslations,
@@ -8,6 +7,7 @@ import {
   sanitizeNewsSummary,
 } from '../src/lib/tradingRules.ts';
 import { runtimeStore } from './config.ts';
+import { getEnvVar } from './env.ts';
 import { executeWithGeminiKeyPool, getGeminiApiKeys } from './geminiPool.ts';
 import { getGptApiKeys, translateNewsWithGpt } from './openaiService.ts';
 
@@ -20,9 +20,24 @@ let inFlightTranslation: Promise<NewsItem[]> | null = null;
 let inFlightNewsFetch: Promise<NewsFeedState> | null = null;
 let translationCooldownUntil = 0;
 
+function getNodeFs(): typeof import('node:fs') | null {
+  try {
+    const proc = (
+      globalThis as { process?: { getBuiltinModule?: (id: string) => unknown } }
+    ).process;
+    if (proc && typeof proc.getBuiltinModule === 'function') {
+      return proc.getBuiltinModule('node:fs') as typeof import('node:fs');
+    }
+  } catch {
+    // Not in Node.js runtime (e.g., Cloudflare Workers)
+  }
+  return null;
+}
+
 function loadTranslationCacheFromDisk() {
   try {
-    if (!fs.existsSync(TRANSLATION_CACHE_PATH)) return;
+    const fs = getNodeFs();
+    if (!fs || !fs.existsSync(TRANSLATION_CACHE_PATH)) return;
     const raw = fs.readFileSync(TRANSLATION_CACHE_PATH, 'utf8');
     const parsed = JSON.parse(raw) as Record<string, { headlineFa: string; summaryFa?: string }>;
     if (parsed && typeof parsed === 'object') {
@@ -39,6 +54,8 @@ function loadTranslationCacheFromDisk() {
 
 function saveTranslationCacheToDisk() {
   try {
+    const fs = getNodeFs();
+    if (!fs) return;
     const entries = Array.from(translationCache.entries()).slice(-120);
     const serialized = JSON.stringify(Object.fromEntries(entries));
     fs.writeFileSync(TRANSLATION_CACHE_PATH, serialized, 'utf8');
@@ -269,7 +286,7 @@ export async function fetchMacroGoldNews(
   language: Language = 'fa',
   forceRefresh = false
 ): Promise<NewsFeedState> {
-  const apiKey = process.env.NEWS_API_KEY?.trim() || '';
+  const apiKey = getEnvVar('NEWS_API_KEY')?.trim() || '';
 
   const now = Date.now();
   if (!forceRefresh && cachedNews && now - lastNewsFetchMs < NEWS_CACHE_MS) {

@@ -1,9 +1,10 @@
-import { GoogleGenAI } from '@google/genai';
+import { GoogleGenAI } from '@google/genai/web';
 import {
   classifyGeminiRetryAction,
   maskSecret,
   parseApiKeyPool,
 } from '../src/lib/tradingRules.ts';
+import { getEnvVar } from './env.ts';
 
 const QUOTA_COOLDOWN_MS = 30 * 60 * 1000; // 30 minutes cooldown after 429 on a model
 const AUTH_COOLDOWN_MS = 6 * 60 * 60 * 1000; // 6 hours cooldown for invalid/blocked key
@@ -16,7 +17,7 @@ function cooldownSlot(modelScope: string, apiKey: string): string {
 }
 
 export function getGeminiApiKeys(): string[] {
-  return parseApiKeyPool(process.env.GEMINI_API_KEY, process.env.GEMINI_API_KEYS);
+  return parseApiKeyPool(getEnvVar('GEMINI_API_KEY'), getEnvVar('GEMINI_API_KEYS'));
 }
 
 export function getGeminiPoolMaskedSummary(modelScope = 'gemini-3.1-flash-lite'): {

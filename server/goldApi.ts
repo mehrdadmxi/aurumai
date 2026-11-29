@@ -6,6 +6,7 @@ import {
   parseTradingViewScannerGold,
   resolveApifyToken,
 } from '../src/lib/tradingRules.ts';
+import { getEnvVar } from './env.ts';
 import { runtimeStore } from './config.ts';
 
 interface GoldTickPoint {
@@ -50,7 +51,7 @@ function buildUnavailablePayload(errorMessage: string): GoldMarketData {
     source: 'GoldAPI (goldapi.io)',
     isCached: false,
     isStale: true,
-    status: process.env.GOLDAPI_API_KEY ? 'error' : 'disconnected',
+    status: getEnvVar('GOLDAPI_API_KEY') ? 'error' : 'disconnected',
     error: errorMessage,
     disclaimer: REFERENCE_DISCLAIMER,
   };
@@ -64,10 +65,10 @@ async function fetchLiveMarketGoldFallback(
   apiKey: string,
   options: { sourceLabel: string; warningError?: string | null }
 ): Promise<GoldMarketData | null> {
-  const actorId = process.env.APIFY_ACTOR_ID?.trim() || 'hOfycUMuUpaFZvG7a';
+  const actorId = getEnvVar('APIFY_ACTOR_ID')?.trim() || 'hOfycUMuUpaFZvG7a';
   const apifyToken = isApifyApiToken(apiKey)
     ? apiKey
-    : resolveApifyToken(process.env.APIFY_API_TOKEN, process.env.GOLDAPI_API_KEY);
+    : resolveApifyToken(getEnvVar('APIFY_API_TOKEN'), getEnvVar('GOLDAPI_API_KEY'));
 
   let spotPrice: number | null = null;
   let spotFetchedAt: string | null = null;
@@ -201,7 +202,7 @@ async function fetchLiveMarketGoldFallback(
 }
 
 export async function fetchGoldReferencePrice(forceRefresh = false): Promise<GoldMarketData> {
-  const rawKey = process.env.GOLDAPI_API_KEY?.trim() || '';
+  const rawKey = getEnvVar('GOLDAPI_API_KEY')?.trim() || '';
   const apiKey = rawKey === 'MY_GOLDAPI_API_KEY' ? '' : rawKey;
 
   const now = Date.now();
