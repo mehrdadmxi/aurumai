@@ -8,7 +8,33 @@ export default defineConfig(() => {
     plugins: [react(), tailwindcss()],
     resolve: {
       alias: {
-        '@': path.resolve(__dirname, '.'),
+        '@': path.resolve(import.meta.dirname, '.'),
+      },
+    },
+    build: {
+      chunkSizeWarningLimit: 700,
+      rolldownOptions: {
+        output: {
+          codeSplitting: {
+            groups: [
+              {
+                name: 'three-vendor',
+                test: /node_modules[\\/]three/,
+                priority: 30,
+              },
+              {
+                name: 'firebase-vendor',
+                test: /node_modules[\\/]@?firebase/,
+                priority: 20,
+              },
+              {
+                name: 'ui-vendor',
+                test: /node_modules[\\/](react|react-dom|motion|lucide-react)/,
+                priority: 10,
+              },
+            ],
+          },
+        },
       },
     },
     server: {

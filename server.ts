@@ -3,6 +3,8 @@ dotenv.config();
 import express, { type NextFunction, type Request, type Response } from 'express';
 import fs from 'node:fs';
 import path from 'node:path';
+import { Readable } from 'node:stream';
+import type { ReadableStream as NodeWebReadableStream } from 'node:stream/web';
 import { fileURLToPath } from 'node:url';
 import {
   extractAdminTokenFromHeaders,
@@ -277,6 +279,139 @@ async function proxyUpstreamRequest(
   }
 }
 
+async function proxyFirestoreStreamRequest(
+  req: Request,
+  res: Response,
+  targetUrl: URL
+): Promise<void> {
+  const abortController = new AbortController();
+  const timeoutTimer = setTimeout(() => abortController.abort(), 90_000);
+  const onClientClose = () => {
+    if (!res.writableFinished) {
+      abortController.abort();
+    }
+  };
+  res.on('close', onClientClose);
+
+  try {
+    const headers = new Headers();
+    for (const [key, value] of Object.entries(req.headers)) {
+      const lower = key.toLowerCase();
+      if (!value || HOP_BY_HOP_REQ_HEADERS.has(lower) || lower === 'cookie') continue;
+      headers.set(key, Array.isArray(value) ? value.join(', ') : value);
+    }
+
+    const hasBody = req.method !== 'GET' && req.method !== 'HEAD';
+    const rawBody = hasBody ? await readRawRequestBody(req) : undefined;
+    const isIdempotentMethod = req.method === 'GET' || req.method === 'HEAD';
+
+    const upstreamRes = await retryWithBackoff(
+      async () => {
+        const response = await fetch(targetUrl.toString(), {
+          method: req.method,
+          headers,
+          body: rawBody && rawBody.length > 0 ? new Uint8Array(rawBody) : undefined,
+          redirect: 'manual',
+          signal: abortController.signal,
+        });
+        if (response.status === 502 || response.status === 503 || response.status === 504) {
+          await response.arrayBuffer().catch(() => undefined);
+          throw new TransientHttpStatusError(
+            `Cloud Firestore returned HTTP ${response.status}`,
+            response.status
+          );
+        }
+        return response;
+      },
+      {
+        maxAttempts: isIdempotentMethod ? 3 : 2,
+        baseDelayMs: 250,
+        maxDelayMs: 1200,
+        operationName: 'proxy:firestore',
+        onRetry: ({ attempt, maxAttempts, delayMs, error }) => {
+          console.warn(
+            `[firestore-proxy] Retrying ${req.method} ${req.path} (attempt ${attempt}/${maxAttempts}, delay ${delayMs}ms):`,
+            error instanceof Error ? error.message : String(error)
+          );
+        },
+      }
+    );
+
+    if (res.writableEnded || res.destroyed) return;
+
+    res.status(upstreamRes.status);
+    for (const [key, value] of upstreamRes.headers.entries()) {
+      const lower = key.toLowerCase();
+      if (HOP_BY_HOP_RES_HEADERS.has(lower) || lower === 'set-cookie') continue;
+      res.setHeader(key, value);
+    }
+    res.setHeader('Cache-Control', 'no-cache, no-transform');
+    res.setHeader('X-Accel-Buffering', 'no');
+    res.flushHeaders?.();
+
+    if (!upstreamRes.body) {
+      res.end();
+      return;
+    }
+
+    const nodeStream = Readable.fromWeb(upstreamRes.body as unknown as NodeWebReadableStream);
+    await new Promise<void>((resolve) => {
+      nodeStream.on('error', (streamErr) => {
+        if (!abortController.signal.aborted) {
+          console.warn(
+            '[firestore-proxy] Upstream stream ended with error:',
+            streamErr instanceof Error ? streamErr.message : String(streamErr)
+          );
+        }
+        if (!res.writableEnded) res.end();
+        resolve();
+      });
+      res.on('error', () => {
+        nodeStream.destroy();
+        resolve();
+      });
+      res.on('close', () => {
+        nodeStream.destroy();
+        resolve();
+      });
+      nodeStream.on('end', () => resolve());
+      nodeStream.pipe(res);
+    });
+  } catch (error) {
+    if (abortController.signal.aborted && (res.writableEnded || res.destroyed)) {
+      return;
+    }
+    if (!res.headersSent) {
+      if (error instanceof TransientHttpStatusError) {
+        res.status(error.status).json({
+          error: {
+            code: error.status,
+            status: 'UNAVAILABLE',
+            message: `Cloud Firestore proxy upstream returned HTTP ${error.status}.`,
+          },
+        });
+      } else {
+        console.error(
+          `Firestore proxy error [${req.method} ${req.path}]:`,
+          error instanceof Error ? error.message : error
+        );
+        res.status(502).json({
+          error: {
+            code: 502,
+            status: 'UNAVAILABLE',
+            message: 'Bad Gateway: failed to reach Cloud Firestore upstream.',
+          },
+        });
+      }
+    } else if (!res.writableEnded) {
+      res.end();
+    }
+  } finally {
+    clearTimeout(timeoutTimer);
+    res.off('close', onClientClose);
+  }
+}
+
 export async function createExpressApp(options?: { mountVite?: boolean }) {
   const app = express();
   app.set('trust proxy', 1);
@@ -345,6 +480,23 @@ export async function createExpressApp(options?: { mountVite?: boolean }) {
       }
     });
   }
+
+  // Same-origin streaming proxy for Cloud Firestore WebChannel & REST endpoints
+  app.all(['/__/firestore', '/__/firestore/*'], async (req, res) => {
+    try {
+      const strippedPath = req.originalUrl.slice('/__/firestore'.length) || '/';
+      const targetUrl = new URL(strippedPath, 'https://firestore.googleapis.com');
+      await proxyFirestoreStreamRequest(req, res, targetUrl);
+    } catch {
+      res.status(400).json({
+        error: {
+          code: 400,
+          status: 'INVALID_ARGUMENT',
+          message: 'Bad Request: invalid Firestore proxy path.',
+        },
+      });
+    }
+  });
 
   app.use(express.json({ limit: '48mb' }));
 
@@ -710,7 +862,10 @@ export async function createExpressApp(options?: { mountVite?: boolean }) {
   });
 
   // Mount Vite middleware in development or serve built dist in production
-  const shouldMountVite = options?.mountVite ?? process.env.NODE_ENV !== 'production';
+  const isStartLifecycle = process.env.npm_lifecycle_event === 'start';
+  const shouldMountVite =
+    options?.mountVite ??
+    (process.env.NODE_ENV !== 'production' && !isStartLifecycle);
   if (shouldMountVite) {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({

@@ -365,3 +365,61 @@ test('Express server exposes /api/analyze/gpt-status and /api/analyze/gpt-valida
   }
 });
 
+test('Express server /__/firestore/* streaming proxy forwards WebChannel channels and retries transient 503s', async () => {
+  const originalFetch = globalThis.fetch;
+  let attempts = 0;
+  let capturedUrl = '';
+
+  await withServer(async (baseUrl) => {
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const target =
+        typeof input === 'string'
+          ? input
+          : input instanceof URL
+            ? input.toString()
+            : input.url;
+
+      if (target.startsWith('http://127.0.0.1:')) {
+        return originalFetch(input, init);
+      }
+
+      attempts += 1;
+      capturedUrl = target;
+      if (attempts === 1) {
+        return new Response('Transient Firestore Gateway Error', { status: 503 });
+      }
+
+      return new Response('12\n[[0,["c"]]]\n', {
+        status: 200,
+        headers: {
+          'Content-Type': 'text/plain; charset=utf-8',
+          'X-HTTP-Session-Id': 'session-xyz-123',
+        },
+      });
+    }) as typeof fetch;
+
+    try {
+      const res = await originalFetch(
+        `${baseUrl}/__/firestore/google.firestore.v1.Firestore/Listen/channel?VER=8&RID=1234`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'text/plain' },
+          body: 'count=1',
+        }
+      );
+      assert.equal(res.status, 200);
+      assert.equal(attempts, 2);
+      assert.equal(
+        capturedUrl,
+        'https://firestore.googleapis.com/google.firestore.v1.Firestore/Listen/channel?VER=8&RID=1234'
+      );
+      assert.equal(res.headers.get('x-http-session-id'), 'session-xyz-123');
+      assert.equal(res.headers.get('x-accel-buffering'), 'no');
+      assert.match(await res.text(), /\[\[0,\["c"\]\]\]/);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+});
+
+

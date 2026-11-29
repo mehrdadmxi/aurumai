@@ -45,11 +45,25 @@ const app = initializeApp({
   authDomain: resolvedFirebaseAuthDomain,
 });
 
+export const isSameOriginFirestoreProxyActive =
+  typeof window !== 'undefined' &&
+  !window.location.hostname.endsWith('.firebaseapp.com') &&
+  !window.location.hostname.endsWith('.web.app');
+
 function createFirestoreInstance() {
+  const firestoreSettings = isSameOriginFirestoreProxyActive
+    ? {
+        host: `${window.location.host}/__/firestore`,
+        ssl: window.location.protocol === 'https:',
+        experimentalForceLongPolling: true,
+        useFetchStreams: false,
+      }
+    : { experimentalAutoDetectLongPolling: true };
+
   try {
     return initializeFirestore(
       app,
-      { experimentalAutoDetectLongPolling: true },
+      firestoreSettings,
       firebaseConfig.firestoreDatabaseId || undefined
     );
   } catch {

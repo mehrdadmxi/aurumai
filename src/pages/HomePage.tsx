@@ -28,23 +28,23 @@ export function HomePage({
       <section className="aurum-glass-strong rounded-2xl p-6 sm:p-10 relative overflow-hidden">
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-8 items-center">
           <div className="lg:col-span-6 space-y-5 z-10 order-last lg:order-first">
-            <p className="text-xs font-medium tracking-wide text-[#D4AF37]">
+            <p className="aurum-fade-in text-xs font-medium tracking-wide text-[#D4AF37]">
               {t.hero.eyebrow}
             </p>
-            <h1 className="text-4xl sm:text-5xl lg:text-6xl font-bold tracking-tight aurum-gold-gradient-text font-display-serif">
+            <h1 className="aurum-fade-in aurum-fade-delay-1 text-4xl sm:text-5xl lg:text-6xl font-bold tracking-tight aurum-gold-gradient-text font-display-serif">
               {t.hero.title}
             </h1>
-            <p className="text-xl sm:text-2xl font-semibold text-[#F5F2EB] leading-snug">
+            <p className="aurum-fade-in aurum-fade-delay-2 text-xl sm:text-2xl font-semibold text-[#F5F2EB] leading-snug">
               {t.hero.slogan}
             </p>
-            <p className="text-sm font-medium text-[#F3E5AB]">
+            <p className="aurum-fade-in aurum-fade-delay-2 text-sm font-medium text-[#F3E5AB]">
               {t.hero.secondarySlogan}
             </p>
-            <p className="text-sm sm:text-base text-[#9A9891] leading-relaxed max-w-xl">
+            <p className="aurum-fade-in aurum-fade-delay-3 text-sm sm:text-base text-[#9A9891] leading-relaxed max-w-xl">
               {t.hero.description}
             </p>
 
-            <div className="flex flex-wrap items-center gap-3 pt-2">
+            <div className="aurum-fade-in aurum-fade-delay-4 flex flex-wrap items-center gap-3 pt-2">
               <button
                 type="button"
                 onClick={() => onNavigate('analysis')}
@@ -70,22 +70,24 @@ export function HomePage({
       </section>
 
       {/* Live GoldAPI Reference Widget */}
-      <LiveGoldWidget
-        language={language}
-        market={market}
-        loading={marketLoading}
-        onRefresh={onRefreshMarket}
-      />
+      <div className="aurum-fade-in aurum-fade-delay-2">
+        <LiveGoldWidget
+          language={language}
+          market={market}
+          loading={marketLoading}
+          onRefresh={onRefreshMarket}
+        />
+      </div>
 
       {/* Multi-Timeframe Methodology */}
       <section className="space-y-6">
-        <div className="max-w-2xl space-y-2">
+        <div className="aurum-fade-in aurum-fade-delay-2 max-w-2xl space-y-2">
           <h2 className="text-2xl font-bold text-[#F5F2EB]">{t.hero.capabilitiesTitle}</h2>
           <p className="text-sm text-[#9A9891] leading-relaxed">{t.hero.capabilitiesSubtitle}</p>
         </div>
 
         <div className="grid grid-cols-1 md:grid-cols-3 gap-5">
-          <article className="aurum-glass rounded-xl p-6 space-y-3">
+          <article className="aurum-fade-in aurum-fade-delay-2 aurum-glass rounded-xl p-6 space-y-3">
             <div className="flex items-center justify-between text-xs text-[#D4AF37] font-mono-num">
               <span>01 · 1H</span>
               <TrendingUp className="w-4 h-4" />
@@ -94,7 +96,7 @@ export function HomePage({
             <p className="text-sm text-[#9A9891] leading-relaxed">{t.hero.cap1Desc}</p>
           </article>
 
-          <article className="aurum-glass rounded-xl p-6 space-y-3">
+          <article className="aurum-fade-in aurum-fade-delay-3 aurum-glass rounded-xl p-6 space-y-3">
             <div className="flex items-center justify-between text-xs text-[#D4AF37] font-mono-num">
               <span>02 · 15M</span>
               <Layers className="w-4 h-4" />
@@ -103,7 +105,7 @@ export function HomePage({
             <p className="text-sm text-[#9A9891] leading-relaxed">{t.hero.cap2Desc}</p>
           </article>
 
-          <article className="aurum-glass rounded-xl p-6 space-y-3">
+          <article className="aurum-fade-in aurum-fade-delay-4 aurum-glass rounded-xl p-6 space-y-3">
             <div className="flex items-center justify-between text-xs text-[#D4AF37] font-mono-num">
               <span>03 · 5M</span>
               <ShieldCheck className="w-4 h-4" />
