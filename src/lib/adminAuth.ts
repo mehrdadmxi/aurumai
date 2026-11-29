@@ -51,13 +51,20 @@ function generateEphemeralSecret(): string {
     .join('');
 }
 
-const EPHEMERAL_SIGNING_SECRET = generateEphemeralSecret();
+let ephemeralSigningSecret: string | null = null;
+
+function getEphemeralSigningSecret(): string {
+  if (!ephemeralSigningSecret) {
+    ephemeralSigningSecret = generateEphemeralSecret();
+  }
+  return ephemeralSigningSecret;
+}
 
 function getSigningSecret(env: AdminEnvLike): string {
   return (
     env.ADMIN_SECRET?.trim() ||
     env.ADMIN_PASSWORD?.trim() ||
-    EPHEMERAL_SIGNING_SECRET
+    getEphemeralSigningSecret()
   );
 }
 
