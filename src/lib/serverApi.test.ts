@@ -279,11 +279,23 @@ test('Express server /__/idtk proxy retries transient HTTP 503 upstream failures
 });
 
 test('Express server exposes /api/analyze/gpt-status and /api/analyze/gpt-validate safely', async () => {
-  const prevKey = process.env.OPENAI_API_KEY;
+  const envKeys = [
+    'OPENAI_API_KEY',
+    'OPENAI_API_KEYS',
+    'GENSPARK_API_KEY',
+    'GENSPARK_API_KEYS',
+    'EXPERIENTIALLABS_API_KEY',
+    'EXPERIENTIALLABS_API_KEYS',
+    'EXPLABS_API_KEY',
+    'EXPLABS_API_KEYS',
+    'XPL_API_KEY',
+    'XPL_API_KEYS',
+  ] as const;
+  const savedEnv = Object.fromEntries(envKeys.map((k) => [k, process.env[k]]));
   const originalFetch = globalThis.fetch;
 
   try {
-    delete process.env.OPENAI_API_KEY;
+    for (const k of envKeys) delete process.env[k];
     await withServer(async (baseUrl) => {
       const statusUnconf = await fetch(`${baseUrl}/api/analyze/gpt-status`);
       assert.equal(statusUnconf.status, 200);
@@ -350,18 +362,92 @@ test('Express server exposes /api/analyze/gpt-status and /api/analyze/gpt-valida
       const validateJson = (await validateRes.json()) as {
         ok: boolean;
         configured: boolean;
+        provider?: string;
         alignmentConfirmed: boolean;
         verificationNote: string;
       };
       assert.equal(validateJson.ok, true);
       assert.equal(validateJson.configured, true);
+      assert.equal(validateJson.provider, 'GPT');
       assert.equal(validateJson.alignmentConfirmed, true);
       assert.equal(validateJson.verificationNote, 'Multi-timeframe setup verified.');
+
+      delete process.env.OPENAI_API_KEY;
+      process.env.GENSPARK_API_KEY = 'gsk-test-validation-key';
+      const gsStatusRes = await originalFetch(`${baseUrl}/api/analyze/gpt-status`);
+      const gsStatusJson = (await gsStatusRes.json()) as { configured: boolean; model: string };
+      assert.equal(gsStatusJson.configured, true);
+
+      const gsValidateRes = await originalFetch(`${baseUrl}/api/analyze/gpt-validate`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          language: 'en',
+          report: {
+            decision: 'SELL',
+            marketDirection: 'Bearish',
+            goldReferencePrice: 2650,
+            tradingPlan: {
+              entryPrice: 2650,
+              stopLoss: 2658,
+              takeProfit1: 2634,
+              riskToRewardRatio: 2.0,
+            },
+          },
+        }),
+      });
+      const gsValidateJson = (await gsValidateRes.json()) as {
+        ok: boolean;
+        configured: boolean;
+        provider?: string;
+        alignmentConfirmed: boolean;
+      };
+      assert.equal(gsValidateJson.ok, true);
+      assert.equal(gsValidateJson.configured, true);
+      assert.equal(gsValidateJson.provider, 'Genspark');
+      assert.equal(gsValidateJson.alignmentConfirmed, true);
+
+      delete process.env.GENSPARK_API_KEY;
+      process.env.EXPERIENTIALLABS_API_KEY = 'xpl_test_validation_key';
+      const xplStatusRes = await originalFetch(`${baseUrl}/api/analyze/gpt-status`);
+      const xplStatusJson = (await xplStatusRes.json()) as { configured: boolean; model: string };
+      assert.equal(xplStatusJson.configured, true);
+
+      const xplValidateRes = await originalFetch(`${baseUrl}/api/analyze/gpt-validate`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          language: 'en',
+          report: {
+            decision: 'BUY',
+            marketDirection: 'Bullish',
+            goldReferencePrice: 2650,
+            tradingPlan: {
+              entryPrice: 2650,
+              stopLoss: 2642,
+              takeProfit1: 2666,
+              riskToRewardRatio: 2.0,
+            },
+          },
+        }),
+      });
+      const xplValidateJson = (await xplValidateRes.json()) as {
+        ok: boolean;
+        configured: boolean;
+        provider?: string;
+        alignmentConfirmed: boolean;
+      };
+      assert.equal(xplValidateJson.ok, true);
+      assert.equal(xplValidateJson.configured, true);
+      assert.equal(xplValidateJson.provider, 'ExperientialLabs');
+      assert.equal(xplValidateJson.alignmentConfirmed, true);
     });
   } finally {
     globalThis.fetch = originalFetch;
-    if (prevKey === undefined) delete process.env.OPENAI_API_KEY;
-    else process.env.OPENAI_API_KEY = prevKey;
+    for (const k of envKeys) {
+      if (savedEnv[k] === undefined) delete process.env[k];
+      else process.env[k] = savedEnv[k];
+    }
   }
 });
 
@@ -421,5 +507,239 @@ test('Express server /__/firestore/* streaming proxy forwards WebChannel channel
     }
   });
 });
+
+test('Express server fetches live gold from xaus.com/api/v1/spot and news from Marketaux API', async () => {
+  const envKeys = [
+    'GOLDAPI_API_KEY',
+    'XAUS_SPOT_URL',
+    'MARKETAUX_API_KEY',
+    'MARKETAUX_API_KEYS',
+    'NEWS_API_KEY',
+  ] as const;
+  const savedEnv = Object.fromEntries(envKeys.map((k) => [k, process.env[k]]));
+  const originalFetch = globalThis.fetch;
+
+  delete process.env.GOLDAPI_API_KEY;
+  delete process.env.XAUS_SPOT_URL;
+  delete process.env.MARKETAUX_API_KEYS;
+  delete process.env.NEWS_API_KEY;
+  process.env.MARKETAUX_API_KEY = 'FixtureMarketauxTestToken1234567890ABCDEF';
+
+  const seenUrls: string[] = [];
+
+  try {
+    await withServer(async (baseUrl) => {
+      globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+        const target =
+          typeof input === 'string'
+            ? input
+            : input instanceof URL
+              ? input.toString()
+              : input.url;
+
+        if (target.startsWith('http://127.0.0.1:')) {
+          return originalFetch(input, init);
+        }
+
+        seenUrls.push(target);
+
+        if (target.startsWith('https://xaus.com/api/v1/spot')) {
+          return new Response(
+            JSON.stringify({
+              xau: { price: 3795.42, currency: 'USD', unit: 'troy_oz' },
+              spot_usd_oz: 3795.42,
+              updated_at: '2026-12-05T13:05:00.000Z',
+              data_state: { status: 'fresh', as_of: '2026-12-05T13:04:58.000Z' },
+              stale: false,
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
+
+        if (target.startsWith('https://scanner.tradingview.com/')) {
+          return new Response(
+            JSON.stringify({
+              data: [
+                {
+                  s: 'OANDA:XAUUSD',
+                  d: [3795.0, 3780.0, 3802.5, 3772.0, 0.4, 15.0],
+                },
+              ],
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
+
+        if (target.startsWith('https://api.marketaux.com/v1/news/all')) {
+          return new Response(
+            JSON.stringify({
+              meta: { found: 1, returned: 1, limit: 12, page: 1 },
+              data: [
+                {
+                  uuid: 'mx-1',
+                  title: 'Gold steady as markets watch US inflation data',
+                  description: 'Spot XAUUSD trades near session highs ahead of CPI.',
+                  source: 'reuters.com',
+                  published_at: new Date().toISOString(),
+                  url: 'https://www.reuters.com/markets/gold-steady',
+                  entities: [{ sentiment_score: 0.45 }],
+                },
+              ],
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
+
+        return new Response('{}', { status: 404 });
+      }) as typeof fetch;
+
+      const goldRes = await originalFetch(`${baseUrl}/api/market/gold?refresh=1`);
+      assert.equal(goldRes.status, 200);
+      const goldJson = (await goldRes.json()) as {
+        market: { price: number; high: number; source: string; status: string };
+      };
+      assert.equal(goldJson.market.price, 3795.42);
+      assert.equal(goldJson.market.high, 3802.5);
+      assert.equal(goldJson.market.status, 'connected');
+      assert.match(goldJson.market.source, /XAUS\.com/i);
+
+      const newsRes = await originalFetch(`${baseUrl}/api/news?lang=en&refresh=1`);
+      assert.equal(newsRes.status, 200);
+      const newsJson = (await newsRes.json()) as {
+        providerConfigured: boolean;
+        providerName: string;
+        status: string;
+        items: Array<{ id: string; headline: string; goldImpact: string }>;
+      };
+      assert.equal(newsJson.providerConfigured, true);
+      assert.equal(newsJson.providerName, 'Marketaux');
+      assert.equal(newsJson.status, 'connected');
+      assert.equal(newsJson.items.length, 1);
+      assert.equal(newsJson.items[0].id, 'mx-1');
+      assert.equal(newsJson.items[0].goldImpact, 'Bullish');
+
+      const marketauxReqUrl = seenUrls.find((u) =>
+        u.startsWith('https://api.marketaux.com/v1/news/all')
+      );
+      assert.ok(marketauxReqUrl);
+      assert.ok(marketauxReqUrl.includes('api_token=FixtureMarketauxTestToken1234567890ABCDEF'));
+      const decodedMarketauxSearch = decodeURIComponent(
+        new URL(marketauxReqUrl).searchParams.get('search') || ''
+      );
+      for (const kw of [
+        'XAUUSD',
+        'Gold',
+        'Gold Price',
+        'Gold Market',
+        'Federal Reserve',
+        'US Dollar',
+        'Inflation',
+        'Interest Rates',
+        'Geopolitical Risk',
+      ]) {
+        assert.ok(
+          decodedMarketauxSearch.includes(kw),
+          `Expected Marketaux query to include ${kw}`
+        );
+      }
+    });
+  } finally {
+    globalThis.fetch = originalFetch;
+    for (const k of envKeys) {
+      if (savedEnv[k] === undefined) delete process.env[k];
+      else process.env[k] = savedEnv[k];
+    }
+  }
+});
+
+test('Express server /api/news merges working RSS URLs even without API keys and filters out non-gold articles', async () => {
+  const envKeys = [
+    'MARKETAUX_API_KEY',
+    'MARKETAUX_API_KEYS',
+    'NEWS_API_KEY',
+    'NEWS_RSS_URLS',
+  ] as const;
+  const savedEnv = Object.fromEntries(envKeys.map((k) => [k, process.env[k]]));
+  const originalFetch = globalThis.fetch;
+
+  for (const k of envKeys) delete process.env[k];
+
+  const recentRfc = new Date(Date.now() - 30 * 60_000).toUTCString();
+  const olderRfc = new Date(Date.now() - 90 * 60_000).toUTCString();
+  const seenRssUrls: string[] = [];
+
+  try {
+    process.env.NEWS_RSS_URLS2 = 'https://custom-rss.example.com/gold.xml';
+    await withServer(async (baseUrl) => {
+      globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+        const target =
+          typeof input === 'string'
+            ? input
+            : input instanceof URL
+              ? input.toString()
+              : input.url;
+
+        if (target.startsWith('http://127.0.0.1:')) {
+          return originalFetch(input, init);
+        }
+
+        seenRssUrls.push(target);
+
+        if (target.startsWith('https://www.investing.com/rss/news_11.rss')) {
+          return new Response(
+            `<?xml version="1.0"?><rss version="2.0"><channel>
+              <item><title>Gold surges as Federal Reserve signals rate pause</title><link>https://www.investing.com/news/gold-surges</link><pubDate>${recentRfc}</pubDate></item>
+              <item><title>Crude oil inventories rise slightly</title><link>https://www.investing.com/news/oil</link><pubDate>${olderRfc}</pubDate></item>
+            </channel></rss>`,
+            { status: 200, headers: { 'Content-Type': 'application/xml' } }
+          );
+        }
+
+        if (target.startsWith('https://news.google.com/rss/search')) {
+          return new Response(
+            `<?xml version="1.0"?><rss version="2.0"><channel>
+              <item><title>US Dollar slips after soft CPI inflation report - Reuters</title><link>https://news.google.com/rss/articles/reuters-1</link><pubDate>${olderRfc}</pubDate><source>Reuters</source></item>
+              <item><title>Residential fire breaks out near Gold Beach</title><link>https://news.google.com/rss/articles/noise-1</link><pubDate>${recentRfc}</pubDate><source>Local</source></item>
+            </channel></rss>`,
+            { status: 200, headers: { 'Content-Type': 'application/xml' } }
+          );
+        }
+
+        return new Response('Unavailable', { status: 503 });
+      }) as typeof fetch;
+
+      const res = await originalFetch(`${baseUrl}/api/news?lang=en&refresh=1`);
+      assert.equal(res.status, 200);
+      const json = (await res.json()) as {
+        providerConfigured: boolean;
+        providerName: string;
+        status: string;
+        error: string | null;
+        items: Array<{ headline: string; source: string }>;
+      };
+      assert.equal(json.providerConfigured, true);
+      assert.equal(json.status, 'connected');
+      assert.equal(json.error, null);
+      assert.match(json.providerName, /Google News/);
+      assert.match(json.providerName, /Investing\.com/);
+      assert.equal(json.items.length, 2);
+      assert.equal(json.items[0].headline, 'Gold surges as Federal Reserve signals rate pause');
+      assert.equal(json.items[1].headline, 'US Dollar slips after soft CPI inflation report');
+      assert.ok(seenRssUrls.some((u) => u.includes('q=gold+market+analysis')));
+      assert.ok(seenRssUrls.some((u) => u.includes('q=Federal+Reserve+interest+rates')));
+      assert.ok(seenRssUrls.some((u) => u.includes('q=global+economic+news')));
+      assert.ok(seenRssUrls.includes('https://custom-rss.example.com/gold.xml'));
+    });
+  } finally {
+    delete process.env.NEWS_RSS_URLS2;
+    globalThis.fetch = originalFetch;
+    for (const k of envKeys) {
+      if (savedEnv[k] === undefined) delete process.env[k];
+      else process.env[k] = savedEnv[k];
+    }
+  }
+});
+
+
 
 

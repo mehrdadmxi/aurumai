@@ -8,7 +8,11 @@ import type {
 import { DEFAULT_XAUUSD_SOURCES, maskSecret, resolveApifyToken } from '../src/lib/tradingRules.ts';
 import { getEnvVar } from './env.ts';
 import { getGeminiPoolMaskedSummary } from './geminiPool.ts';
-import { getGptPoolMaskedSummary } from './openaiService.ts';
+import {
+  getExperientialLabsPoolMaskedSummary,
+  getGensparkPoolMaskedSummary,
+  getOpenAiPoolMaskedSummary,
+} from './openaiService.ts';
 
 export interface ApiTelemetryEntry {
   status: ApiConnectionStatus;
@@ -30,11 +34,20 @@ const SECRET_PLACEHOLDERS = new Set([
   'MY_GOLDAPI_API_KEY',
   'MY_APIFY_API_TOKEN',
   'MY_NEWS_API_KEY',
+  'MY_MARKETAUX_API_KEY',
 ]);
 
 function readConfiguredSecret(raw?: string): string {
   const val = (raw || '').trim();
   return val && !SECRET_PLACEHOLDERS.has(val.toUpperCase()) ? val : '';
+}
+
+function readConfiguredNewsSecret(): string {
+  return (
+    readConfiguredSecret(getEnvVar('MARKETAUX_API_KEY')) ||
+    readConfiguredSecret(getEnvVar('MARKETAUX_API_KEYS')) ||
+    readConfiguredSecret(getEnvVar('NEWS_API_KEY'))
+  );
 }
 
 class RuntimeStore {
@@ -49,7 +62,10 @@ class RuntimeStore {
 
   xauusdSources: ApifySourceEntry[] = [...DEFAULT_XAUUSD_SOURCES];
 
-  telemetry: Record<'GoldAPI' | 'Apify' | 'Gemini' | 'GPT' | 'NewsAPI', ApiTelemetryEntry> = {
+  telemetry: Record<
+    'GoldAPI' | 'Apify' | 'Gemini' | 'GPT' | 'Genspark' | 'ExperientialLabs' | 'NewsAPI',
+    ApiTelemetryEntry
+  > = {
     GoldAPI: {
       status: 'disconnected',
       lastSuccessfulRequest: null,
@@ -72,25 +88,41 @@ class RuntimeStore {
         : 'GEMINI_API_KEY is not configured in environment secrets.',
     },
     GPT: {
-      status: getGptPoolMaskedSummary().configured ? 'connected' : 'disconnected',
+      status: getOpenAiPoolMaskedSummary().configured ? 'connected' : 'disconnected',
       lastSuccessfulRequest: null,
-      lastError: getGptPoolMaskedSummary().configured
+      lastError: getOpenAiPoolMaskedSummary().configured
         ? null
         : 'OPENAI_API_KEY is not configured in environment secrets.',
     },
-    NewsAPI: {
-      status: readConfiguredSecret(getEnvVar('NEWS_API_KEY')) ? 'connected' : 'disconnected',
+    Genspark: {
+      status: getGensparkPoolMaskedSummary().configured ? 'connected' : 'disconnected',
       lastSuccessfulRequest: null,
-      lastError: readConfiguredSecret(getEnvVar('NEWS_API_KEY'))
+      lastError: getGensparkPoolMaskedSummary().configured
         ? null
-        : 'NEWS_API_KEY is not configured.',
+        : 'GENSPARK_API_KEY is not configured in environment secrets.',
+    },
+    ExperientialLabs: {
+      status: getExperientialLabsPoolMaskedSummary().configured ? 'connected' : 'disconnected',
+      lastSuccessfulRequest: null,
+      lastError: getExperientialLabsPoolMaskedSummary().configured
+        ? null
+        : 'EXPERIENTIALLABS_API_KEY is not configured in environment secrets.',
+    },
+    NewsAPI: {
+      status: readConfiguredNewsSecret() ? 'connected' : 'disconnected',
+      lastSuccessfulRequest: null,
+      lastError: readConfiguredNewsSecret()
+        ? null
+        : 'MARKETAUX_API_KEY / NEWS_API_KEY is not configured.',
     },
   };
 
   analysisLogs: AnalysisLogEntry[] = [];
   dailyUsageByClient: Map<string, { date: string; count: number }> = new Map();
 
-  recordApiSuccess(name: 'GoldAPI' | 'Apify' | 'Gemini' | 'GPT' | 'NewsAPI') {
+  recordApiSuccess(
+    name: 'GoldAPI' | 'Apify' | 'Gemini' | 'GPT' | 'Genspark' | 'ExperientialLabs' | 'NewsAPI'
+  ) {
     this.telemetry[name] = {
       status: 'connected',
       lastSuccessfulRequest: new Date().toISOString(),
@@ -99,7 +131,7 @@ class RuntimeStore {
   }
 
   recordApiError(
-    name: 'GoldAPI' | 'Apify' | 'Gemini' | 'GPT' | 'NewsAPI',
+    name: 'GoldAPI' | 'Apify' | 'Gemini' | 'GPT' | 'Genspark' | 'ExperientialLabs' | 'NewsAPI',
     error: string,
     status: ApiConnectionStatus = 'error'
   ) {
@@ -138,14 +170,18 @@ class RuntimeStore {
 
   getApiHealthSummaries(): ApiHealthSummary[] {
     const geminiSummary = getGeminiPoolMaskedSummary();
-    const gptSummary = getGptPoolMaskedSummary();
+    const openAiSummary = getOpenAiPoolMaskedSummary();
+    const gensparkSummary = getGensparkPoolMaskedSummary();
+    const xplSummary = getExperientialLabsPoolMaskedSummary();
     const keyMap: Record<'GoldAPI' | 'Apify' | 'NewsAPI', string> = {
-      GoldAPI: readConfiguredSecret(getEnvVar('GOLDAPI_API_KEY')),
+      GoldAPI: readConfiguredSecret(getEnvVar('GOLDAPI_API_KEY')) || 'XAUS_SPOT_LIVE',
       Apify: resolveApifyToken(getEnvVar('APIFY_API_TOKEN'), getEnvVar('GOLDAPI_API_KEY')),
-      NewsAPI: readConfiguredSecret(getEnvVar('NEWS_API_KEY')),
+      NewsAPI: readConfiguredNewsSecret(),
     };
 
-    return (['GoldAPI', 'Apify', 'Gemini', 'GPT', 'NewsAPI'] as const).map((name) => {
+    return (
+      ['GoldAPI', 'Apify', 'Gemini', 'GPT', 'Genspark', 'ExperientialLabs', 'NewsAPI'] as const
+    ).map((name) => {
       const t = this.telemetry[name];
       if (name === 'Gemini') {
         return {
@@ -164,26 +200,62 @@ class RuntimeStore {
       if (name === 'GPT') {
         return {
           name,
-          configured: gptSummary.configured,
-          maskedKey: gptSummary.maskedDisplay,
-          status: gptSummary.configured ? (t.status === 'disconnected' ? 'connected' : t.status) : 'disconnected',
+          configured: openAiSummary.configured,
+          maskedKey: openAiSummary.maskedDisplay,
+          status: openAiSummary.configured ? (t.status === 'disconnected' ? 'connected' : t.status) : 'disconnected',
           lastSuccessfulRequest: t.lastSuccessfulRequest,
-          lastError: gptSummary.configured
+          lastError: openAiSummary.configured
             ? t.lastError === 'OPENAI_API_KEY is not configured in environment secrets.'
               ? null
               : t.lastError
             : t.lastError || 'GPT secret is not configured.',
         };
       }
+      if (name === 'Genspark') {
+        return {
+          name,
+          configured: gensparkSummary.configured,
+          maskedKey: gensparkSummary.maskedDisplay,
+          status: gensparkSummary.configured ? (t.status === 'disconnected' ? 'connected' : t.status) : 'disconnected',
+          lastSuccessfulRequest: t.lastSuccessfulRequest,
+          lastError: gensparkSummary.configured
+            ? t.lastError === 'GENSPARK_API_KEY is not configured in environment secrets.'
+              ? null
+              : t.lastError
+            : t.lastError || 'Genspark secret is not configured.',
+        };
+      }
+      if (name === 'ExperientialLabs') {
+        return {
+          name,
+          configured: xplSummary.configured,
+          maskedKey: xplSummary.maskedDisplay,
+          status: xplSummary.configured ? (t.status === 'disconnected' ? 'connected' : t.status) : 'disconnected',
+          lastSuccessfulRequest: t.lastSuccessfulRequest,
+          lastError: xplSummary.configured
+            ? t.lastError === 'EXPERIENTIALLABS_API_KEY is not configured in environment secrets.'
+              ? null
+              : t.lastError
+            : t.lastError || 'ExperientialLabs secret is not configured.',
+        };
+      }
       const secret = keyMap[name];
-      const configured = Boolean(secret && secret.trim().length > 0);
+      const hasLiveKeylessNews = name === 'NewsAPI' && !secret && t.status === 'connected';
+      const configured = Boolean((secret && secret.trim().length > 0) || hasLiveKeylessNews);
       const envName = name === 'GoldAPI' ? 'GOLDAPI_API_KEY' : name === 'Apify' ? 'APIFY_API_TOKEN' : 'NEWS_API_KEY';
       const defaultMissingMsg =
-        name === 'NewsAPI' ? 'NEWS_API_KEY is not configured.' : `${envName} is not configured in environment secrets.`;
+        name === 'NewsAPI'
+          ? 'MARKETAUX_API_KEY / NEWS_API_KEY is not configured.'
+          : `${envName} is not configured in environment secrets.`;
       return {
         name,
         configured,
-        maskedKey: maskSecret(secret),
+        maskedKey:
+          name === 'GoldAPI' && secret === 'XAUS_SPOT_LIVE'
+            ? 'XAUS.com (Keyless Spot)'
+            : hasLiveKeylessNews
+              ? 'Multi-Source Live RSS'
+              : maskSecret(secret),
         status: configured ? t.status : 'disconnected',
         lastSuccessfulRequest: t.lastSuccessfulRequest,
         lastError: configured

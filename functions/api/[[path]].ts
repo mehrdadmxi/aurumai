@@ -14,9 +14,10 @@ import { runMultiTimeframeAnalysis, type UploadedChartInput } from '../../server
 import { fetchGoldReferencePrice, getSessionGoldTicks } from '../../server/goldApi.ts';
 import { fetchMacroGoldNews } from '../../server/newsService.ts';
 import {
+  type BackupAiProvider,
   getGptApiKeys,
-  getGptModelName,
   getGptPoolMaskedSummary,
+  getModelNameForProvider,
   reviewAnalysisWithGpt,
 } from '../../server/openaiService.ts';
 import type { PagesContext, PagesEnv } from '../_shared/types.ts';
@@ -358,7 +359,7 @@ export async function handleApiRequest(context: PagesContext): Promise<Response>
           alignmentConfirmed: false,
           verificationNote: '',
           riskAdvisory: '',
-          error: 'OpenAI-compatible GPT service is not configured in server secrets.',
+          error: 'Backup AI service (OpenAI / Genspark / ExperientialLabs) is not configured in server secrets.',
         });
       }
 
@@ -367,6 +368,7 @@ export async function handleApiRequest(context: PagesContext): Promise<Response>
       const numOrNull = (val: unknown): number | null =>
         typeof val === 'number' && Number.isFinite(val) ? val : null;
 
+      let usedProvider = 'GPT' as BackupAiProvider;
       try {
         const review = await reviewAnalysisWithGpt({
           language,
@@ -379,23 +381,31 @@ export async function handleApiRequest(context: PagesContext): Promise<Response>
           goldReferencePrice: numOrNull(body.report.goldReferencePrice),
           newsSummary: String(body.report.fundamentalContext?.relevantEvents || 'Unavailable').slice(0, 400),
           timeframeSummary: `1H: ${String(body.report.analysis1H?.mainTrend || '')} | 15M: ${String(body.report.analysis15M?.bosChochMss || '')} | 5M: ${String(body.report.analysis5M?.entryConfirmation || '')}`,
+          callbacks: {
+            onProviderSuccess: (provider) => {
+              usedProvider = provider;
+              runtimeStore.recordApiSuccess(provider);
+            },
+            onProviderError: (provider, message) => {
+              runtimeStore.recordApiError(provider, message, 'error');
+            },
+          },
         });
-        runtimeStore.recordApiSuccess('GPT');
         return jsonResponse({
           ok: true,
           configured: true,
-          model: getGptModelName(),
+          provider: usedProvider,
+          model: getModelNameForProvider(usedProvider),
           alignmentConfirmed: review.alignmentConfirmed,
           verificationNote: review.verificationNote,
           riskAdvisory: review.riskAdvisory,
         });
       } catch (gptErr) {
-        const msg = gptErr instanceof Error ? gptErr.message : 'GPT secondary validation failed.';
-        runtimeStore.recordApiError('GPT', msg, 'error');
+        const msg = gptErr instanceof Error ? gptErr.message : 'Backup AI secondary validation failed.';
         return jsonResponse({
           ok: false,
           configured: true,
-          model: getGptModelName(),
+          model: getGptPoolMaskedSummary().model,
           alignmentConfirmed: false,
           verificationNote: '',
           riskAdvisory: '',

@@ -586,10 +586,38 @@ export function formatGeminiErrorMessage(rawMessage: string, language: 'fa' | 'e
   return raw || (language === 'fa' ? 'خطا در تحلیل تصاویر با هوش مصنوعی.' : 'Gemini Vision request failed.');
 }
 
+export function isGensparkApiKey(key?: string): boolean {
+  return Boolean(key && /^(gsk-|gsk_)/i.test(key.trim()));
+}
+
+export function isExperientialLabsApiKey(key?: string): boolean {
+  return Boolean(key && /^xpl_/i.test(key.trim()));
+}
+
 export function parseApiKeyPool(primaryKey?: string, poolEnv?: string): string[] {
   const PLACEHOLDER_KEYS = new Set([
     'MY_GEMINI_API_KEY',
     'YOUR_GEMINI_API_KEY',
+    'MY_OPENAI_API_KEY',
+    'YOUR_OPENAI_API_KEY',
+    'OPENAI_API_KEY',
+    'MY_GENSPARK_API_KEY',
+    'YOUR_GENSPARK_API_KEY',
+    'GENSPARK_API_KEY',
+    'MY_EXPERIENTIALLABS_API_KEY',
+    'YOUR_EXPERIENTIALLABS_API_KEY',
+    'EXPERIENTIALLABS_API_KEY',
+    'MY_EXPLABS_API_KEY',
+    'YOUR_EXPLABS_API_KEY',
+    'EXPLABS_API_KEY',
+    'MY_XPL_API_KEY',
+    'YOUR_XPL_API_KEY',
+    'XPL_API_KEY',
+    'MY_MARKETAUX_API_KEY',
+    'YOUR_MARKETAUX_API_KEY',
+    'MARKETAUX_API_KEY',
+    'MY_NEWS_API_KEY',
+    'NEWS_API_KEY',
     'MY_API_KEY',
     'GEMINI_API_KEY',
     'REPLACE_ME',
@@ -739,9 +767,56 @@ export function parseTradingViewScannerGold(payload: unknown): TradingViewScanne
   return { price, open, high, low, prevClose, change, changePercent };
 }
 
+export interface XausSpotGoldQuote {
+  price: number;
+  fetchedAt: string;
+  isStale: boolean;
+}
+
+export function parseXausSpotGold(payload: unknown): XausSpotGoldQuote | null {
+  if (!payload || typeof payload !== 'object') return null;
+  const record = payload as {
+    xau?: { price?: unknown; currency?: unknown };
+    spot_usd_oz?: unknown;
+    updated_at?: unknown;
+    stale?: unknown;
+    data_state?: { status?: unknown; as_of?: unknown };
+  };
+  const statusStr = typeof record.data_state?.status === 'string' ? record.data_state.status.toLowerCase() : '';
+  if (statusStr === 'unavailable') return null;
+
+  const rawPrice =
+    typeof record.xau?.price === 'number' && Number.isFinite(record.xau.price)
+      ? record.xau.price
+      : typeof record.spot_usd_oz === 'number' && Number.isFinite(record.spot_usd_oz)
+        ? record.spot_usd_oz
+        : null;
+  if (rawPrice === null || rawPrice <= 0) return null;
+
+  const rawAsOf =
+    typeof record.data_state?.as_of === 'string' && record.data_state.as_of.trim()
+      ? record.data_state.as_of.trim()
+      : typeof record.updated_at === 'string' && record.updated_at.trim()
+        ? record.updated_at.trim()
+        : new Date().toISOString();
+
+  return {
+    price: +rawPrice.toFixed(2),
+    fetchedAt: rawAsOf,
+    isStale: Boolean(record.stale) || statusStr === 'stale',
+  };
+}
+
+export function isLikelyMarketauxKey(key?: string): boolean {
+  const trimmed = (key || '').trim();
+  if (!trimmed || trimmed.startsWith('ank_') || trimmed.startsWith('pub_')) return false;
+  return /^[A-Za-z0-9]{36,64}$/.test(trimmed) && /[A-Z]/.test(trimmed);
+}
+
 export interface ParsedRssNewsEntry {
   id: string;
   headline: string;
+  summary?: string;
   source: string;
   publishedAt: string;
   url?: string;
@@ -755,12 +830,24 @@ function decodeXmlEntities(input: string): string {
     .replace(/&gt;/g, '>')
     .replace(/&quot;/g, '"')
     .replace(/&apos;|&#39;/g, "'")
-    .replace(/&#(\d+);/g, (_m, dec) => String.fromCharCode(Number(dec)))
+    .replace(/&nbsp;/g, ' ')
+    .replace(/&#x([0-9a-fA-F]+);/g, (_m, hex) => {
+      const code = Number.parseInt(hex, 16);
+      return Number.isFinite(code) ? String.fromCodePoint(code) : '';
+    })
+    .replace(/&#(\d+);/g, (_m, dec) => {
+      const code = Number(dec);
+      return Number.isFinite(code) ? String.fromCodePoint(code) : '';
+    })
     .replace(/\s+/g, ' ')
     .trim();
 }
 
-export function parseGoogleNewsRss(xmlText: string, maxItems = 12): ParsedRssNewsEntry[] {
+export function parseGoogleNewsRss(
+  xmlText: string,
+  maxItems = 12,
+  defaultSource = 'Google News'
+): ParsedRssNewsEntry[] {
   if (!xmlText || typeof xmlText !== 'string') return [];
   const entries: ParsedRssNewsEntry[] = [];
   const itemMatches = xmlText.match(/<item\b[^>]*>[\s\S]*?<\/item>/gi) || [];
@@ -770,8 +857,15 @@ export function parseGoogleNewsRss(xmlText: string, maxItems = 12): ParsedRssNew
     const rawTitle = itemXml.match(/<title\b[^>]*>([\s\S]*?)<\/title>/i)?.[1] || '';
     const rawLink = itemXml.match(/<link\b[^>]*>([\s\S]*?)<\/link>/i)?.[1] || '';
     const rawGuid = itemXml.match(/<guid\b[^>]*>([\s\S]*?)<\/guid>/i)?.[1] || '';
-    const rawPubDate = itemXml.match(/<pubDate\b[^>]*>([\s\S]*?)<\/pubDate>/i)?.[1] || '';
-    const rawSource = itemXml.match(/<source\b[^>]*>([\s\S]*?)<\/source>/i)?.[1] || '';
+    const rawPubDate =
+      itemXml.match(/<pubDate\b[^>]*>([\s\S]*?)<\/pubDate>/i)?.[1] ||
+      itemXml.match(/<dc:date\b[^>]*>([\s\S]*?)<\/dc:date>/i)?.[1] ||
+      '';
+    const rawSource =
+      itemXml.match(/<source\b[^>]*>([\s\S]*?)<\/source>/i)?.[1] ||
+      itemXml.match(/<author\b[^>]*>([\s\S]*?)<\/author>/i)?.[1] ||
+      '';
+    const rawDescription = itemXml.match(/<description\b[^>]*>([\s\S]*?)<\/description>/i)?.[1] || '';
 
     let headline = decodeXmlEntities(rawTitle);
     if (!headline) continue;
@@ -786,18 +880,117 @@ export function parseGoogleNewsRss(xmlText: string, maxItems = 12): ParsedRssNew
       }
     }
 
+    const decodedDescription = decodeXmlEntities(rawDescription);
+    const summary = sanitizeNewsSummary(decodedDescription);
     const url = decodeXmlEntities(rawLink) || undefined;
     const id = decodeXmlEntities(rawGuid) || url || `rss-${entries.length}`;
     entries.push({
       id,
       headline,
-      source: source || 'Google News',
+      ...(summary && summary !== headline && !summary.startsWith(headline) ? { summary } : {}),
+      source: source || defaultSource,
       publishedAt: normalizeNewsTimestamp(decodeXmlEntities(rawPubDate)),
       ...(url ? { url } : {}),
     });
   }
 
   return entries;
+}
+
+const GOLD_MACRO_MATCHERS: RegExp[] = [
+  /\bxauusd\b/i,
+  /\bgold\b/i,
+  /\bgold price\b/i,
+  /\bgold market\b/i,
+  /\bbullion\b/i,
+  /\bfederal reserve\b/i,
+  /\bfomc\b/i,
+  /\bpowell\b/i,
+  /\bfed\b/i,
+  /\bus dollar\b/i,
+  /\bdollar\b/i,
+  /\bdxy\b/i,
+  /\binflation\b/i,
+  /\bcpi\b/i,
+  /\bpce\b/i,
+  /\binterest rates?\b/i,
+  /\brate (?:cut|hike|decision|hold)\b/i,
+  /\btreasury yields?\b/i,
+  /\bbond yields?\b/i,
+  /\bgeopolitical risk\b/i,
+  /\bgeopolit/i,
+  /\bhormuz\b/i,
+  /\bmiddle east\b/i,
+  /\bsafe[- ]haven\b/i,
+  /\bnonfarm\b/i,
+  /\bpayrolls?\b/i,
+  /\bnfp\b/i,
+  /\bcentral banks?\b/i,
+];
+
+const NON_FINANCIAL_NEWS_NOISE: RegExp =
+  /\b(?:football|state championship|hs sports|h\.s\.|gold ball|gold medal|olympic|soccer|basketball|baseball|nfl|nba|ncaa|couple lost|scam|lottery|grammy|oscar|box office|album|goldberg|goldstein|gold beach|residential fire)\b/i;
+
+export function matchesGoldMacroKeywords(text: string): boolean {
+  if (!text || typeof text !== 'string') return false;
+  if (NON_FINANCIAL_NEWS_NOISE.test(text)) return false;
+  return GOLD_MACRO_MATCHERS.some((pattern) => pattern.test(text));
+}
+
+export function normalizeNewsUrlKey(rawUrl?: string): string {
+  if (!rawUrl || typeof rawUrl !== 'string') return '';
+  try {
+    const u = new URL(rawUrl.trim());
+    return `${u.hostname.replace(/^www\./, '').toLowerCase()}${u.pathname.replace(/\/+$/, '').toLowerCase()}`;
+  } catch {
+    return rawUrl.trim().toLowerCase();
+  }
+}
+
+export function normalizeHeadlineKey(headline: string): string {
+  return headline
+    .toLowerCase()
+    .replace(/[^a-z0-9\s]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .split(' ')
+    .slice(0, 9)
+    .join(' ');
+}
+
+export function mergeAndRankNewsItems<
+  T extends { id: string; headline: string; publishedAt: string; url?: string }
+>(items: T[], maxItems = 12, maxAgeDaysForPreferredFreshness = 14): T[] {
+  const deduped: T[] = [];
+  const seenUrls = new Set<string>();
+  const seenHeadlines = new Set<string>();
+
+  const sorted = [...items]
+    .filter((item) => !NON_FINANCIAL_NEWS_NOISE.test(item.headline))
+    .sort((a, b) => Date.parse(b.publishedAt) - Date.parse(a.publishedAt));
+
+  for (const item of sorted) {
+    const urlKey = normalizeNewsUrlKey(item.url);
+    const headlineKey = normalizeHeadlineKey(item.headline);
+    if (!headlineKey) continue;
+    if (urlKey && seenUrls.has(urlKey)) continue;
+    if (seenHeadlines.has(headlineKey)) continue;
+    if (urlKey) seenUrls.add(urlKey);
+    seenHeadlines.add(headlineKey);
+    deduped.push(item);
+  }
+
+  const now = Date.now();
+  const cutoffMs = maxAgeDaysForPreferredFreshness * 24 * 60 * 60 * 1000;
+  const freshItems = deduped.filter((item) => {
+    const ts = Date.parse(item.publishedAt);
+    return Number.isFinite(ts) && now - ts <= cutoffMs;
+  });
+
+  if (freshItems.length >= 4) {
+    return freshItems.slice(0, maxItems);
+  }
+  return deduped.slice(0, maxItems);
 }
 
 export function resolveFirebaseAuthDomain(options: {

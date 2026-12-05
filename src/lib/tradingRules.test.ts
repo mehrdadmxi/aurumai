@@ -12,8 +12,11 @@ import {
   formatGeminiErrorMessage,
   isApifyApiToken,
   isExplicitNonGoldSymbol,
+  isLikelyMarketauxKey,
   maskSecret,
+  matchesGoldMacroKeywords,
   MAX_IMAGE_BYTES,
+  mergeAndRankNewsItems,
   mergeNewsTranslations,
   normalizeNewsTimestamp,
   parseApiKeyPool,
@@ -22,6 +25,7 @@ import {
   parsePercentChange,
   parseTradingViewPrice,
   parseTradingViewScannerGold,
+  parseXausSpotGold,
   resolveApifyToken,
   resolveFirebaseAuthDomain,
   sanitizeNewsSummary,
@@ -414,5 +418,95 @@ test('resolveFirebaseAuthDomain uses same-origin proxy on hosted domains and fal
     'ais-dev-xyz.europe-west2.run.app'
   );
 });
+
+test('parseXausSpotGold parses fresh/stale/unavailable responses and isLikelyMarketauxKey detects Marketaux tokens', () => {
+  const fresh = parseXausSpotGold({
+    xau: { price: 3795.156, currency: 'USD', unit: 'troy_oz' },
+    spot_usd_oz: 3795.1499,
+    updated_at: '2026-12-05T13:03:57.234Z',
+    data_state: { status: 'fresh', as_of: '2026-12-05T13:03:32.061Z' },
+    stale: false,
+  });
+  assert.deepEqual(fresh, {
+    price: 3795.16,
+    fetchedAt: '2026-12-05T13:03:32.061Z',
+    isStale: false,
+  });
+
+  const unavailable = parseXausSpotGold({
+    xau: { price: 3795.15 },
+    data_state: { status: 'unavailable' },
+  });
+  assert.equal(unavailable, null);
+
+  assert.equal(isLikelyMarketauxKey('FixtureMarketauxTokenWithUpperAndLower1234'), true);
+  assert.equal(isLikelyMarketauxKey('0123456789abcdef0123456789abcdef'), false);
+  assert.equal(isLikelyMarketauxKey('pub_1234567890abcdef1234567890abcdef'), false);
+  assert.equal(isLikelyMarketauxKey('ank_1234567890abcdef1234567890abcdef'), false);
+});
+
+test('matchesGoldMacroKeywords matches gold/macro terms and rejects unrelated headlines', () => {
+  assert.equal(matchesGoldMacroKeywords('Gold Price rallies ahead of Federal Reserve decision'), true);
+  assert.equal(matchesGoldMacroKeywords('XAUUSD holds gains as US Dollar weakens on soft inflation'), true);
+  assert.equal(matchesGoldMacroKeywords('Rising geopolitical risk boosts safe-haven demand'), true);
+  assert.equal(matchesGoldMacroKeywords('New streaming drama tops weekend box office'), false);
+  assert.equal(matchesGoldMacroKeywords('Medicare prescription drug savings update for seniors'), false);
+});
+
+test('mergeAndRankNewsItems deduplicates URLs/headlines and prioritizes recent items over stale archives', () => {
+  const now = Date.now();
+  const hoursAgo = (h: number) => new Date(now - h * 3600_000).toISOString();
+  const staleYear = '2023-01-11T05:38:00.000Z';
+
+  const merged = mergeAndRankNewsItems(
+    [
+      {
+        id: 'old-1',
+        headline: 'Gold Market Commentary - January 2023',
+        publishedAt: staleYear,
+        url: 'https://example.com/old-gold',
+      },
+      {
+        id: 'fresh-1',
+        headline: 'Gold rebounds after US payrolls surprise',
+        publishedAt: hoursAgo(2),
+        url: 'https://www.investing.com/news/gold-rebounds?utm_source=rss',
+      },
+      {
+        id: 'fresh-1-dup',
+        headline: 'Gold rebounds after US payrolls surprise!',
+        publishedAt: hoursAgo(3),
+        url: 'https://investing.com/news/gold-rebounds',
+      },
+      {
+        id: 'fresh-2',
+        headline: 'Dollar retreats ahead of Fed interest rates decision',
+        publishedAt: hoursAgo(1),
+        url: 'https://cnbc.com/dollar-retreats',
+      },
+      {
+        id: 'fresh-3',
+        headline: 'Treasury yields fall as inflation cools',
+        publishedAt: hoursAgo(4),
+        url: 'https://reuters.com/yields-fall',
+      },
+      {
+        id: 'fresh-4',
+        headline: 'Geopolitical risk lifts XAUUSD near session highs',
+        publishedAt: hoursAgo(5),
+        url: 'https://kitco.com/xauusd-highs',
+      },
+    ],
+    12,
+    14
+  );
+
+  assert.equal(merged.length, 4);
+  assert.equal(merged[0].id, 'fresh-2');
+  assert.equal(merged[1].id, 'fresh-1');
+  assert.ok(!merged.some((item) => item.id === 'old-1'));
+  assert.ok(!merged.some((item) => item.id === 'fresh-1-dup'));
+});
+
 
 

@@ -4,6 +4,7 @@ import {
   parsePercentChange,
   parseTradingViewPrice,
   parseTradingViewScannerGold,
+  parseXausSpotGold,
   resolveApifyToken,
 } from '../src/lib/tradingRules.ts';
 import { getEnvVar } from './env.ts';
@@ -15,6 +16,7 @@ interface GoldTickPoint {
 }
 
 const GOLD_API_URL = 'https://www.goldapi.io/api/XAU/USD';
+const XAUS_SPOT_URL = 'https://xaus.com/api/v1/spot?compact=1';
 const MIN_MANUAL_REFRESH_MS = 10_000;
 
 let cachedGoldData: GoldMarketData | null = null;
@@ -70,13 +72,25 @@ async function fetchLiveMarketGoldFallback(
     ? apiKey
     : resolveApifyToken(getEnvVar('APIFY_API_TOKEN'), getEnvVar('GOLDAPI_API_KEY'));
 
+  let xausQuote: ReturnType<typeof parseXausSpotGold> = null;
   let spotPrice: number | null = null;
   let spotFetchedAt: string | null = null;
   let tvQuote: ReturnType<typeof parseTradingViewScannerGold> = null;
   let apifyPrice: number | null = null;
   let apifyChangePct: number | null = null;
 
-  const [tvRes, goldApiRes, apifyLastRes] = await Promise.allSettled([
+  const customXausUrl = (getEnvVar('XAUS_SPOT_URL') || getEnvVar('GOLD_SPOT_URL') || '').trim();
+  const xausTargetUrl = customXausUrl.startsWith('https://')
+    ? customXausUrl.includes('compact=')
+      ? customXausUrl
+      : `${customXausUrl}${customXausUrl.includes('?') ? '&' : '?'}compact=1`
+    : XAUS_SPOT_URL;
+
+  const [xausRes, tvRes, goldApiRes, apifyLastRes] = await Promise.allSettled([
+    fetch(xausTargetUrl, {
+      headers: { Accept: 'application/json' },
+      signal: AbortSignal.timeout(5500),
+    }),
     fetch('https://scanner.tradingview.com/cfd/scan', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -97,6 +111,11 @@ async function fetchLiveMarketGoldFallback(
         )
       : Promise.resolve(null),
   ]);
+
+  if (xausRes.status === 'fulfilled' && xausRes.value.ok) {
+    const xausJson = await xausRes.value.json().catch(() => null);
+    xausQuote = parseXausSpotGold(xausJson);
+  }
 
   if (tvRes.status === 'fulfilled' && tvRes.value.ok) {
     const tvJson = await tvRes.value.json().catch(() => null);
@@ -133,7 +152,7 @@ async function fetchLiveMarketGoldFallback(
     }
   }
 
-  if (spotPrice === null && !tvQuote && apifyPrice === null && apifyToken) {
+  if (xausQuote === null && spotPrice === null && !tvQuote && apifyPrice === null && apifyToken) {
     try {
       const runRes = await fetch(
         `https://api.apify.com/v2/acts/${encodeURIComponent(actorId)}/run-sync-get-dataset-items?timeout=25`,
@@ -164,12 +183,21 @@ async function fetchLiveMarketGoldFallback(
     }
   }
 
-  const finalPrice = spotPrice ?? tvQuote?.price ?? apifyPrice;
+  const finalPrice =
+    (xausQuote && !xausQuote.isStale ? xausQuote.price : null) ??
+    spotPrice ??
+    tvQuote?.price ??
+    xausQuote?.price ??
+    apifyPrice;
   if (finalPrice === null) {
     return null;
   }
 
-  const fetchedAt = spotFetchedAt || new Date().toISOString();
+  const fetchedAt =
+    (xausQuote && !xausQuote.isStale ? xausQuote.fetchedAt : null) ||
+    spotFetchedAt ||
+    xausQuote?.fetchedAt ||
+    new Date().toISOString();
   const prevClose = tvQuote?.prevClose ?? null;
   const change =
     tvQuote?.change !== null && tvQuote?.change !== undefined
@@ -178,6 +206,12 @@ async function fetchLiveMarketGoldFallback(
         ? +(finalPrice - prevClose).toFixed(2)
         : null;
   const changePercent = tvQuote?.changePercent ?? apifyChangePct;
+  const resolvedSource =
+    xausQuote && !xausQuote.isStale
+      ? tvQuote
+        ? 'XAUS.com + TradingView Live'
+        : 'XAUS.com Live Spot'
+      : options.sourceLabel;
 
   return {
     symbol: 'XAUUSD',
@@ -192,7 +226,7 @@ async function fetchLiveMarketGoldFallback(
     ask: null,
     timestamp: Math.floor(Date.parse(fetchedAt) / 1000) || Math.floor(Date.now() / 1000),
     fetchedAt,
-    source: options.sourceLabel,
+    source: resolvedSource,
     isCached: false,
     isStale: false,
     status: 'connected',
@@ -236,8 +270,8 @@ export async function fetchGoldReferencePrice(forceRefresh = false): Promise<Gol
     try {
       if (!apiKey || isApifyApiToken(apiKey)) {
         const sourceLabel = isApifyApiToken(apiKey)
-          ? 'Apify + TradingView Live'
-          : 'TradingView + Gold-API Live';
+          ? 'XAUS.com + Apify + TradingView Live'
+          : 'XAUS.com + TradingView Live';
         const liveFallback = await fetchLiveMarketGoldFallback(apiKey, {
           sourceLabel,
           warningError: null,
@@ -361,6 +395,17 @@ export async function fetchGoldReferencePrice(forceRefresh = false): Promise<Gol
         err instanceof Error && err.name === 'AbortError'
           ? 'GoldAPI request timed out after 8 seconds.'
           : 'Network failure while contacting GoldAPI.';
+      const fallbackLive = await fetchLiveMarketGoldFallback(apiKey, {
+        sourceLabel: 'XAUS.com + TradingView (fallback)',
+        warningError: `${msg} Using live fallback reference price.`,
+      });
+      if (fallbackLive) {
+        cachedGoldData = fallbackLive;
+        runtimeStore.recordApiSuccess('GoldAPI');
+        sessionTicks.push({ time: fallbackLive.fetchedAt!, price: fallbackLive.price! });
+        if (sessionTicks.length > 60) sessionTicks.shift();
+        return fallbackLive;
+      }
       runtimeStore.recordApiError('GoldAPI', msg, 'error');
       return buildUnavailablePayload(msg);
     } finally {

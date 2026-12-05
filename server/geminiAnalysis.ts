@@ -21,7 +21,11 @@ import { getEnvVar } from './env.ts';
 import { executeWithGeminiKeyPool, getGeminiApiKeys } from './geminiPool.ts';
 import {
   analyzeChartsWithGpt,
+  type BackupAiProvider,
+  getExperientialLabsApiKeys,
+  getGensparkApiKeys,
   getGptApiKeys,
+  getOpenAiOnlyKeys,
   reviewAnalysisWithGpt,
 } from './openaiService.ts';
 import { fetchGoldReferencePrice } from './goldApi.ts';
@@ -333,7 +337,7 @@ export async function runMultiTimeframeAnalysis(params: {
     );
     throw Object.assign(
       new Error(
-        'AI Vision service is not configured (missing GEMINI_API_KEY and OPENAI_API_KEY in server secrets).'
+        'AI Vision service is not configured (missing GEMINI_API_KEY, OPENAI_API_KEY, GENSPARK_API_KEY, or EXPERIENTIALLABS_API_KEY in server secrets).'
       ),
       { code: 'GEMINI_NOT_CONFIGURED' }
     );
@@ -365,10 +369,11 @@ export async function runMultiTimeframeAnalysis(params: {
       new Promise<T>((resolve) => setTimeout(() => resolve(fallback), ms)),
     ]);
 
+  const marketauxKey = getEnvVar('MARKETAUX_API_KEY')?.trim() || '';
   const newsKey = getEnvVar('NEWS_API_KEY')?.trim() || '';
   const fallbackNews: NewsFeedState = {
-    providerConfigured: Boolean(newsKey),
-    providerName: newsKey.startsWith('pub_') ? 'NewsData.io' : 'NewsAPI',
+    providerConfigured: Boolean(marketauxKey || newsKey),
+    providerName: marketauxKey ? 'Marketaux' : newsKey.startsWith('pub_') ? 'NewsData.io' : 'NewsAPI',
     status: 'disconnected',
     lastFetchedAt: null,
     error: 'Timed out waiting for news feed.',
@@ -560,6 +565,22 @@ Execution Checklist:
     if (parsedFromGemini) {
       parsedRaw = parsedFromGemini;
     } else if (hasGpt) {
+      callbacks.onStage(
+        4,
+        totalStages,
+        'finding_5m_entry',
+        language === 'fa'
+          ? 'محدودیت یا خطای Gemini؛ در حال انتقال خودکار تحلیل چارت‌ها به هوش مصنوعی پشتیبان (GPT / Genspark / ExperientialLabs)...'
+          : 'Gemini unavailable or rate-limited; automatically switching to backup AI Vision (GPT / Genspark / ExperientialLabs)...'
+      );
+      let activeBackupProvider: BackupAiProvider =
+        getOpenAiOnlyKeys().length > 0
+          ? 'GPT'
+          : getGensparkApiKeys().length > 0
+            ? 'Genspark'
+            : getExperientialLabsApiKeys().length > 0
+              ? 'ExperientialLabs'
+              : 'GPT';
       try {
         parsedRaw = await analyzeChartsWithGpt({
           charts: [
@@ -569,12 +590,21 @@ Execution Checklist:
           ],
           systemInstruction: GEMINI_SYSTEM_INSTRUCTION,
           userPrompt,
+          callbacks: {
+            onProviderSuccess: (provider) => {
+              activeBackupProvider = provider;
+              runtimeStore.recordApiSuccess(provider);
+            },
+            onProviderError: (provider, message) => {
+              activeBackupProvider = provider;
+              runtimeStore.recordApiError(provider, message, 'error');
+            },
+          },
         });
         usedGptPrimary = true;
-        runtimeStore.recordApiSuccess('GPT');
       } catch (gptErr) {
-        const gptMsg = gptErr instanceof Error ? gptErr.message : 'GPT Vision fallback failed.';
-        runtimeStore.recordApiError('GPT', gptMsg, 'error');
+        const gptMsg = gptErr instanceof Error ? gptErr.message : 'Backup AI Vision fallback failed.';
+        runtimeStore.recordApiError(activeBackupProvider, gptMsg, 'error');
         throw geminiFailure || gptErr;
       }
     } else {
@@ -583,9 +613,6 @@ Execution Checklist:
   } catch (err) {
     const rawMsg = err instanceof Error ? err.message : 'AI Vision request failed.';
     const friendly = formatGeminiErrorMessage(rawMsg, language);
-    if (!hasGemini) {
-      runtimeStore.recordApiError('GPT', friendly, 'error');
-    }
     runtimeStore.addAnalysisLog({
       id: analysisId,
       createdAt: new Date().toISOString(),
@@ -700,6 +727,7 @@ Execution Checklist:
   let gptSecondOpinionNote = '';
   let gptRiskAdvisory = '';
   if (!skipGptReview && !usedGptPrimary && hasGpt) {
+    let reviewProvider = 'GPT' as BackupAiProvider;
     try {
       const review = await reviewAnalysisWithGpt({
         language,
@@ -718,25 +746,38 @@ Execution Checklist:
                 .join(' | ')
             : 'Unavailable',
         timeframeSummary: `1H: ${String(a1h.mainTrend || '')} | 15M: ${String(a15m.bosChochMss || '')} | 5M: ${String(a5m.entryConfirmation || '')}`,
+        callbacks: {
+          onProviderSuccess: (provider) => {
+            reviewProvider = provider;
+            runtimeStore.recordApiSuccess(provider);
+          },
+          onProviderError: (provider, message) => {
+            runtimeStore.recordApiError(provider, message, 'error');
+          },
+        },
       });
-      runtimeStore.recordApiSuccess('GPT');
       if (review.verificationNote) {
+        const providerLabel =
+          reviewProvider === 'Genspark'
+            ? 'Genspark'
+            : reviewProvider === 'ExperientialLabs'
+              ? 'ExperientialLabs'
+              : 'GPT';
         const prefix =
           language === 'fa'
             ? review.alignmentConfirmed
-              ? 'تاییدیه دوگانه GPT:'
-              : 'یادداشت ریسک GPT:'
+              ? `تاییدیه دوگانه ${providerLabel}:`
+              : `یادداشت ریسک ${providerLabel}:`
             : review.alignmentConfirmed
-              ? 'GPT Second-Opinion Verified:'
-              : 'GPT Second-Opinion Caution:';
+              ? `${providerLabel} Second-Opinion Verified:`
+              : `${providerLabel} Second-Opinion Caution:`;
         gptSecondOpinionNote = `${prefix} ${review.verificationNote}`;
       }
       if (review.riskAdvisory) {
         gptRiskAdvisory = review.riskAdvisory;
       }
-    } catch (gptErr) {
-      const gptMsg = gptErr instanceof Error ? gptErr.message : 'GPT verification skipped.';
-      runtimeStore.recordApiError('GPT', gptMsg, 'error');
+    } catch {
+      // Provider errors are already recorded via callbacks; second-opinion review is optional.
     }
   }
 
