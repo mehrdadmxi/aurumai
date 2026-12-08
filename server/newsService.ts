@@ -164,16 +164,101 @@ function categorizeHeadline(title: string): {
   return { category, goldImpact };
 }
 
+const TRANSLATION_MODEL_CASCADE: Array<{
+  model: string;
+  thinkingLevel: ThinkingLevel;
+  timeoutMs: number;
+}> = [
+  { model: 'gemini-3.5-flash-lite', thinkingLevel: ThinkingLevel.MINIMAL, timeoutMs: 10_000 },
+  { model: 'gemini-3.1-flash-lite', thinkingLevel: ThinkingLevel.MINIMAL, timeoutMs: 5_000 },
+];
+
+async function translateBatchWithGeminiModel(
+  batch: NewsItem[],
+  spec: { model: string; thinkingLevel: ThinkingLevel; timeoutMs: number }
+): Promise<Array<{ id: string; headlineFa: string; summaryFa?: string }>> {
+  const shortToRealId = new Map<string, string>();
+  const inputPayload = batch.map((item, idx) => {
+    const shortId = String(idx + 1);
+    shortToRealId.set(shortId, item.id);
+    return {
+      id: shortId,
+      headline: item.headline,
+      ...(item.summary ? { summary: item.summary.slice(0, 160) } : {}),
+    };
+  });
+
+  const response = await executeWithGeminiKeyPool(
+    (ai, { abortSignal }) =>
+      ai.models.generateContent({
+        model: spec.model,
+        contents: `Translate the following financial/economic news items accurately into natural, fluent Persian (Farsi) used by gold (XAUUSD) and forex traders. Keep financial tickers/abbreviations like XAUUSD, FOMC, CPI, PCE, NFP, DXY, Fed clear and accurate. Return one translated entry per item id.\n\nItems:\n${JSON.stringify(inputPayload)}`,
+        config: {
+          systemInstruction:
+            'You are a professional financial translator specializing in macroeconomics, Federal Reserve policy, inflation, and XAUUSD gold news. Translate English headlines and summaries into concise, accurate Persian (Farsi) without adding invented facts.',
+          thinkingConfig: { thinkingLevel: spec.thinkingLevel },
+          responseMimeType: 'application/json',
+          responseSchema: {
+            type: Type.ARRAY,
+            items: {
+              type: Type.OBJECT,
+              properties: {
+                id: { type: Type.STRING },
+                headlineFa: { type: Type.STRING },
+                summaryFa: { type: Type.STRING },
+              },
+              required: ['id', 'headlineFa'],
+            },
+          },
+          ...(abortSignal ? { abortSignal } : {}),
+        },
+      }),
+    {
+      modelScope: spec.model,
+      timeoutMs: spec.timeoutMs,
+      maxTotalMs: spec.timeoutMs + 6_000,
+      maxTransientAttempts: 4,
+    }
+  );
+
+  const rawText = (response.text ?? '[]')
+    .replace(/^```json\s*/i, '')
+    .replace(/^```\s*/i, '')
+    .replace(/```$/i, '')
+    .trim();
+  const parsed = JSON.parse(rawText) as Array<{
+    id?: string | number;
+    headlineFa?: string;
+    summaryFa?: string;
+  }>;
+
+  if (!Array.isArray(parsed)) return [];
+  const mapped: Array<{ id: string; headlineFa: string; summaryFa?: string }> = [];
+  for (let i = 0; i < parsed.length; i++) {
+    const entry = parsed[i];
+    const rawId = entry?.id !== undefined && entry?.id !== null ? String(entry.id).trim() : String(i + 1);
+    const realId = shortToRealId.get(rawId) || batch[i]?.id;
+    const headlineFa = entry?.headlineFa?.trim();
+    if (realId && headlineFa) {
+      mapped.push({
+        id: realId,
+        headlineFa,
+        ...(entry.summaryFa?.trim() ? { summaryFa: entry.summaryFa.trim() } : {}),
+      });
+    }
+  }
+  return mapped;
+}
+
 async function translateNewsItemsToPersian(items: NewsItem[]): Promise<NewsItem[]> {
   if (items.length === 0) return items;
 
-  // Apply any cached translations immediately
   const cachedEntries: Array<{ id: string; headlineFa?: string; summaryFa?: string }> = [];
   const pendingItems: NewsItem[] = [];
 
   for (const item of items) {
     const cacheKey = `${item.id}::${item.headline}`;
-    const hit = translationCache.get(cacheKey);
+    const hit = translationCache.get(cacheKey) || translationCache.get(item.headline);
     if (hit) {
       cachedEntries.push({ id: item.id, headlineFa: hit.headlineFa, summaryFa: hit.summaryFa });
     } else if (!item.headlineFa) {
@@ -199,7 +284,9 @@ async function translateNewsItemsToPersian(items: NewsItem[]): Promise<NewsItem[
       const doneMap = new Map(done.map((d) => [d.id, d]));
       return merged.map((m) => {
         const hit = doneMap.get(m.id);
-        return hit?.headlineFa ? { ...m, headlineFa: hit.headlineFa, summaryFa: hit.summaryFa ?? m.summaryFa } : m;
+        return hit?.headlineFa
+          ? { ...m, headlineFa: hit.headlineFa, summaryFa: hit.summaryFa ?? m.summaryFa }
+          : m;
       });
     } catch {
       return merged;
@@ -211,82 +298,65 @@ async function translateNewsItemsToPersian(items: NewsItem[]): Promise<NewsItem[
       let remaining = [...pendingItems];
 
       if (canTryGemini && remaining.length > 0) {
-        try {
-          const inputPayload = remaining.map((item) => ({
-            id: item.id,
-            headline: item.headline,
-            summary: (item.summary || '').slice(0, 180),
-          }));
+        let hitRateLimitOnAllModels = false;
+        for (const spec of TRANSLATION_MODEL_CASCADE) {
+          if (remaining.length === 0) break;
+          const chunks: NewsItem[][] = [];
+          for (let i = 0; i < remaining.length; i += 4) {
+            chunks.push(remaining.slice(i, i + 4));
+          }
 
-          const response = await executeWithGeminiKeyPool(
-            (ai, { abortSignal }) =>
-              ai.models.generateContent({
-                model: 'gemini-3.1-flash-lite',
-                contents: `Translate the following financial/economic news items accurately into natural, professional Persian (Farsi) used by gold (XAUUSD) and forex traders. Keep financial tickers/abbreviations like XAUUSD, FOMC, CPI, PCE, NFP, DXY, Fed clear and accurate. Return one translated entry per item id.\n\nItems:\n${JSON.stringify(inputPayload)}`,
-                config: {
-                  systemInstruction:
-                    'You are a professional financial translator specializing in macroeconomics, Federal Reserve policy, inflation, and XAUUSD gold news. Translate English headlines and summaries into concise, accurate Persian (Farsi) without adding invented facts.',
-                  thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL },
-                  responseMimeType: 'application/json',
-                  responseSchema: {
-                    type: Type.ARRAY,
-                    items: {
-                      type: Type.OBJECT,
-                      properties: {
-                        id: { type: Type.STRING },
-                        headlineFa: { type: Type.STRING },
-                        summaryFa: { type: Type.STRING },
-                      },
-                      required: ['id', 'headlineFa'],
-                    },
-                  },
-                  ...(abortSignal ? { abortSignal } : {}),
-                },
-              }),
-            {
-              modelScope: 'gemini-3.1-flash-lite',
-              timeoutMs: 6_500,
-              maxTotalMs: 18_000,
-              maxTransientAttempts: 4,
-            }
+          const settled = await Promise.allSettled(
+            chunks.map((chunk) => translateBatchWithGeminiModel(chunk, spec))
           );
+          const batchTranslations: Array<{ id: string; headlineFa: string; summaryFa?: string }> = [];
+          let any429 = false;
+          for (const res of settled) {
+            if (res.status === 'fulfilled') {
+              batchTranslations.push(...res.value);
+            } else {
+              const msg = res.reason instanceof Error ? res.reason.message : String(res.reason || '');
+              if (msg.includes('429') || msg.includes('RESOURCE_EXHAUSTED')) {
+                any429 = true;
+              }
+            }
+          }
 
-          const rawText = (response.text ?? '[]')
-            .replace(/^```json\s*/i, '')
-            .replace(/^```\s*/i, '')
-            .replace(/```$/i, '')
-            .trim();
-          const parsed = JSON.parse(rawText) as Array<{
-            id: string;
-            headlineFa?: string;
-            summaryFa?: string;
-          }>;
-
-          if (Array.isArray(parsed)) {
-            for (const entry of parsed) {
+          if (batchTranslations.length > 0) {
+            for (const entry of batchTranslations) {
               const sourceItem = remaining.find((p) => p.id === entry.id);
-              if (sourceItem && entry.headlineFa?.trim()) {
-                translationCache.set(`${sourceItem.id}::${sourceItem.headline}`, {
-                  headlineFa: entry.headlineFa.trim(),
-                  ...(entry.summaryFa?.trim() ? { summaryFa: entry.summaryFa.trim() } : {}),
-                });
+              if (sourceItem && entry.headlineFa) {
+                const val = {
+                  headlineFa: entry.headlineFa,
+                  ...(entry.summaryFa ? { summaryFa: entry.summaryFa } : {}),
+                };
+                translationCache.set(`${sourceItem.id}::${sourceItem.headline}`, val);
+                translationCache.set(sourceItem.headline, val);
               }
             }
             saveTranslationCacheToDisk();
-            merged = mergeNewsTranslations(merged, parsed);
+            merged = mergeNewsTranslations(merged, batchTranslations);
             remaining = merged.filter((m) => !m.headlineFa);
+            hitRateLimitOnAllModels = false;
+          } else if (any429) {
+            hitRateLimitOnAllModels = true;
           }
-        } catch (err) {
-          const msg = err instanceof Error ? err.message : String(err);
-          if (msg.includes('429') || msg.includes('RESOURCE_EXHAUSTED')) {
-            translationCooldownUntil = Date.now() + 15 * 60 * 1000;
-          }
+        }
+
+        if (hitRateLimitOnAllModels && remaining.length > 0) {
+          translationCooldownUntil = Date.now() + 2 * 60 * 1000;
         }
       }
 
       if (remaining.length > 0 && canTryGpt) {
         try {
-          const gptTranslations = await translateNewsWithGpt(remaining, {
+          const shortToRealId = new Map<string, string>();
+          const shortItems = remaining.map((item, idx) => {
+            const shortId = String(idx + 1);
+            shortToRealId.set(shortId, item.id);
+            return { ...item, id: shortId };
+          });
+          const gptRaw = await translateNewsWithGpt(shortItems, {
             onProviderSuccess: (provider) => {
               runtimeStore.recordApiSuccess(provider);
             },
@@ -294,14 +364,20 @@ async function translateNewsItemsToPersian(items: NewsItem[]): Promise<NewsItem[
               runtimeStore.recordApiError(provider, message, 'error');
             },
           });
+          const gptTranslations = gptRaw.map((entry) => ({
+            ...entry,
+            id: shortToRealId.get(entry.id) || entry.id,
+          }));
           if (gptTranslations.length > 0) {
             for (const entry of gptTranslations) {
               const sourceItem = remaining.find((p) => p.id === entry.id);
               if (sourceItem && entry.headlineFa?.trim()) {
-                translationCache.set(`${sourceItem.id}::${sourceItem.headline}`, {
+                const val = {
                   headlineFa: entry.headlineFa.trim(),
                   ...(entry.summaryFa?.trim() ? { summaryFa: entry.summaryFa.trim() } : {}),
-                });
+                };
+                translationCache.set(`${sourceItem.id}::${sourceItem.headline}`, val);
+                translationCache.set(sourceItem.headline, val);
               }
             }
             saveTranslationCacheToDisk();

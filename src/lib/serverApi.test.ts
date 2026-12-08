@@ -740,6 +740,94 @@ test('Express server /api/news merges working RSS URLs even without API keys and
   }
 });
 
+test('Express server /api/news?lang=fa translates long-ID RSS headlines into Persian', async () => {
+  const envKeys = [
+    'GEMINI_API_KEY',
+    'GEMINI_API_KEYS',
+    'OPENAI_API_KEY',
+    'GENSPARK_API_KEY',
+    'MARKETAUX_API_KEY',
+    'MARKETAUX_API_KEYS',
+    'NEWS_API_KEY',
+  ] as const;
+  const savedEnv = Object.fromEntries(envKeys.map((k) => [k, process.env[k]]));
+  const originalFetch = globalThis.fetch;
+
+  for (const k of envKeys) delete process.env[k];
+  process.env.OPENAI_API_KEY = 'sk-test-fa-translation';
+
+  const recentRfc = new Date(Date.now() - 15 * 60_000).toUTCString();
+  const longGuid = 'CBMi' + 'A'.repeat(240);
+
+  try {
+    await withServer(async (baseUrl) => {
+      globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+        const target =
+          typeof input === 'string'
+            ? input
+            : input instanceof URL
+              ? input.toString()
+              : input.url;
+
+        if (target.startsWith('http://127.0.0.1:')) {
+          return originalFetch(input, init);
+        }
+
+        if (target.startsWith('https://news.google.com/rss/search')) {
+          return new Response(
+            `<?xml version="1.0"?><rss version="2.0"><channel>
+              <item><title>Gold rises as Fed signals rate pause - Reuters</title><link>https://news.google.com/rss/articles/${longGuid}</link><guid>${longGuid}</guid><pubDate>${recentRfc}</pubDate><source>Reuters</source></item>
+            </channel></rss>`,
+            { status: 200, headers: { 'Content-Type': 'application/xml' } }
+          );
+        }
+
+        if (target.includes('/chat/completions')) {
+          return new Response(
+            JSON.stringify({
+              choices: [
+                {
+                  message: {
+                    content: JSON.stringify({
+                      translations: [
+                        {
+                          id: '1',
+                          headlineFa: 'افزایش قیمت طلا همزمان با سیگنال توقف نرخ بهره توسط فدرال رزرو',
+                        },
+                      ],
+                    }),
+                  },
+                },
+              ],
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
+
+        return new Response('Unavailable', { status: 503 });
+      }) as typeof fetch;
+
+      const res = await originalFetch(`${baseUrl}/api/news?lang=fa&refresh=1`);
+      assert.equal(res.status, 200);
+      const json = (await res.json()) as {
+        status: string;
+        items: Array<{ id: string; headline: string; headlineFa?: string }>;
+      };
+      assert.equal(json.status, 'connected');
+      assert.equal(json.items.length, 1);
+      assert.equal(json.items[0].id, longGuid);
+      assert.match(json.items[0].headlineFa || '', /فدرال رزرو/);
+    });
+  } finally {
+    globalThis.fetch = originalFetch;
+    for (const k of envKeys) {
+      if (savedEnv[k] === undefined) delete process.env[k];
+      else process.env[k] = savedEnv[k];
+    }
+  }
+});
+
+
 
 
 
