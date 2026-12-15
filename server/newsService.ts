@@ -14,6 +14,7 @@ import { runtimeStore } from './config.ts';
 import { getEnvVar } from './env.ts';
 import { executeWithGeminiKeyPool, getGeminiApiKeys } from './geminiPool.ts';
 import { getGptApiKeys, translateNewsWithGpt } from './openaiService.ts';
+import { hasCloudflareAiAccess, translateNewsWithCloudflareFast } from './cloudflareAiService.ts';
 
 const TRANSLATION_CACHE_PATH = '/tmp/aurum-news-translations.json';
 let cachedNews: NewsFeedState | null = null;
@@ -61,6 +62,7 @@ function getNodeFs(): typeof import('node:fs') | null {
 }
 
 function loadTranslationCacheFromDisk() {
+  if (getEnvVar('AURUM_SKIP_DISK_TRANSLATION_CACHE') === '1') return;
   try {
     const fs = getNodeFs();
     if (!fs || !fs.existsSync(TRANSLATION_CACHE_PATH)) return;
@@ -79,6 +81,7 @@ function loadTranslationCacheFromDisk() {
 }
 
 function saveTranslationCacheToDisk() {
+  if (getEnvVar('AURUM_SKIP_DISK_TRANSLATION_CACHE') === '1') return;
   try {
     const fs = getNodeFs();
     if (!fs) return;
@@ -88,6 +91,15 @@ function saveTranslationCacheToDisk() {
   } catch {
     // Ignore cache write failures
   }
+}
+
+export function clearNewsCacheForTests(): void {
+  cachedNews = null;
+  lastNewsFetchMs = 0;
+  translationCooldownUntil = 0;
+  inFlightTranslation = null;
+  inFlightNewsFetch = null;
+  translationCache.clear();
 }
 
 loadTranslationCacheFromDisk();
@@ -273,8 +285,9 @@ async function translateNewsItemsToPersian(items: NewsItem[]): Promise<NewsItem[
 
   const canTryGemini = Date.now() >= translationCooldownUntil && getGeminiApiKeys().length > 0;
   const canTryGpt = getGptApiKeys().length > 0;
+  const canTryCloudflare = hasCloudflareAiAccess();
 
-  if (!canTryGemini && !canTryGpt) {
+  if (!canTryGemini && !canTryGpt && !canTryCloudflare) {
     return merged;
   }
 
@@ -382,9 +395,34 @@ async function translateNewsItemsToPersian(items: NewsItem[]): Promise<NewsItem[
             }
             saveTranslationCacheToDisk();
             merged = mergeNewsTranslations(merged, gptTranslations);
+            remaining = merged.filter((m) => !m.headlineFa);
           }
         } catch {
           // Provider errors already recorded via callbacks; English headlines remain shown.
+        }
+      }
+
+      if (remaining.length > 0 && canTryCloudflare) {
+        try {
+          const cfTranslations = await translateNewsWithCloudflareFast(remaining);
+          if (cfTranslations.length > 0) {
+            for (const entry of cfTranslations) {
+              const sourceItem = remaining.find((p) => p.id === entry.id);
+              if (sourceItem && entry.headlineFa?.trim()) {
+                const val = {
+                  headlineFa: entry.headlineFa.trim(),
+                  ...(entry.summaryFa?.trim() ? { summaryFa: entry.summaryFa.trim() } : {}),
+                };
+                translationCache.set(`${sourceItem.id}::${sourceItem.headline}`, val);
+                translationCache.set(sourceItem.headline, val);
+              }
+            }
+            saveTranslationCacheToDisk();
+            merged = mergeNewsTranslations(merged, cfTranslations);
+            runtimeStore.recordApiSuccess('CloudflareAI');
+          }
+        } catch {
+          // Optional fast fallback
         }
       }
     } catch {

@@ -13,6 +13,7 @@ import {
   getGensparkPoolMaskedSummary,
   getOpenAiPoolMaskedSummary,
 } from './openaiService.ts';
+import { getCloudflareAiMaskedSummary } from './cloudflareAiService.ts';
 
 export interface ApiTelemetryEntry {
   status: ApiConnectionStatus;
@@ -63,7 +64,7 @@ class RuntimeStore {
   xauusdSources: ApifySourceEntry[] = [...DEFAULT_XAUUSD_SOURCES];
 
   telemetry: Record<
-    'GoldAPI' | 'Apify' | 'Gemini' | 'GPT' | 'Genspark' | 'ExperientialLabs' | 'NewsAPI',
+    'GoldAPI' | 'Apify' | 'Gemini' | 'GPT' | 'Genspark' | 'ExperientialLabs' | 'CloudflareAI' | 'NewsAPI',
     ApiTelemetryEntry
   > = {
     GoldAPI: {
@@ -108,6 +109,13 @@ class RuntimeStore {
         ? null
         : 'EXPERIENTIALLABS_API_KEY is not configured in environment secrets.',
     },
+    CloudflareAI: {
+      status: getCloudflareAiMaskedSummary().configured ? 'connected' : 'disconnected',
+      lastSuccessfulRequest: null,
+      lastError: getCloudflareAiMaskedSummary().configured
+        ? null
+        : 'Cloudflare AI binding / CLOUDFLARE_API_TOKEN is not configured.',
+    },
     NewsAPI: {
       status: readConfiguredNewsSecret() ? 'connected' : 'disconnected',
       lastSuccessfulRequest: null,
@@ -121,7 +129,7 @@ class RuntimeStore {
   dailyUsageByClient: Map<string, { date: string; count: number }> = new Map();
 
   recordApiSuccess(
-    name: 'GoldAPI' | 'Apify' | 'Gemini' | 'GPT' | 'Genspark' | 'ExperientialLabs' | 'NewsAPI'
+    name: 'GoldAPI' | 'Apify' | 'Gemini' | 'GPT' | 'Genspark' | 'ExperientialLabs' | 'CloudflareAI' | 'NewsAPI'
   ) {
     this.telemetry[name] = {
       status: 'connected',
@@ -131,7 +139,7 @@ class RuntimeStore {
   }
 
   recordApiError(
-    name: 'GoldAPI' | 'Apify' | 'Gemini' | 'GPT' | 'Genspark' | 'ExperientialLabs' | 'NewsAPI',
+    name: 'GoldAPI' | 'Apify' | 'Gemini' | 'GPT' | 'Genspark' | 'ExperientialLabs' | 'CloudflareAI' | 'NewsAPI',
     error: string,
     status: ApiConnectionStatus = 'error'
   ) {
@@ -173,6 +181,7 @@ class RuntimeStore {
     const openAiSummary = getOpenAiPoolMaskedSummary();
     const gensparkSummary = getGensparkPoolMaskedSummary();
     const xplSummary = getExperientialLabsPoolMaskedSummary();
+    const cfSummary = getCloudflareAiMaskedSummary();
     const keyMap: Record<'GoldAPI' | 'Apify' | 'NewsAPI', string> = {
       GoldAPI: readConfiguredSecret(getEnvVar('GOLDAPI_API_KEY')) || 'XAUS_SPOT_LIVE',
       Apify: resolveApifyToken(getEnvVar('APIFY_API_TOKEN'), getEnvVar('GOLDAPI_API_KEY')),
@@ -180,9 +189,23 @@ class RuntimeStore {
     };
 
     return (
-      ['GoldAPI', 'Apify', 'Gemini', 'GPT', 'Genspark', 'ExperientialLabs', 'NewsAPI'] as const
+      ['GoldAPI', 'Apify', 'Gemini', 'GPT', 'Genspark', 'ExperientialLabs', 'CloudflareAI', 'NewsAPI'] as const
     ).map((name) => {
       const t = this.telemetry[name];
+      if (name === 'CloudflareAI') {
+        return {
+          name,
+          configured: cfSummary.configured,
+          maskedKey: cfSummary.maskedDisplay,
+          status: cfSummary.configured ? (t.status === 'disconnected' ? 'connected' : t.status) : 'disconnected',
+          lastSuccessfulRequest: t.lastSuccessfulRequest,
+          lastError: cfSummary.configured
+            ? t.lastError === 'Cloudflare AI binding / CLOUDFLARE_API_TOKEN is not configured.'
+              ? null
+              : t.lastError
+            : t.lastError || 'Cloudflare Workers AI is not configured.',
+        };
+      }
       if (name === 'Gemini') {
         return {
           name,

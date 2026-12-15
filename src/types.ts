@@ -172,6 +172,55 @@ export interface TradingPlan {
   isEntryValidAtCurrentPrice: boolean;
 }
 
+export type AiCouncilVerdictStance = 'APPROVE' | 'CAUTION' | 'REJECT';
+
+export type AiCouncilSpecialistRole =
+  | 'chart_vision'
+  | 'pattern_scout'
+  | 'htf_strategist'
+  | 'smc_reasoning'
+  | 'quant_rr'
+  | 'fast_technical'
+  | 'cloud_auditor';
+
+export interface AiCouncilMemberVerdict {
+  id: string;
+  modelId: string;
+  displayName: string;
+  provider: 'CloudflareAI' | 'Gemini' | 'GPT' | 'Genspark' | 'ExperientialLabs';
+  role: AiCouncilSpecialistRole;
+  roleTitleFa: string;
+  roleTitleEn: string;
+  stance: AiCouncilVerdictStance;
+  confidence: number;
+  summary: string;
+  keyRisk: string;
+  latencyMs?: number;
+}
+
+export type AiCouncilConsensusLevel =
+  | 'STRONG_CONFIRM'
+  | 'CAUTIOUS_CONFIRM'
+  | 'SPLIT'
+  | 'OPPOSE';
+
+export interface AiCouncilSummary {
+  triggered: boolean;
+  entryDirection: SignalDecision;
+  visionPrimaryModel: string;
+  consensusLevel: AiCouncilConsensusLevel;
+  approveCount: number;
+  cautionCount: number;
+  rejectCount: number;
+  totalModels: number;
+  consensusPercent: number;
+  headlineFa: string;
+  headlineEn: string;
+  synthesisNoteFa: string;
+  synthesisNoteEn: string;
+  verdicts: AiCouncilMemberVerdict[];
+}
+
 export interface AnalysisReport {
   id: string;
   symbol: 'XAUUSD';
@@ -222,6 +271,8 @@ export interface AnalysisReport {
   };
   apifyContextUsed: boolean;
   validationOverrides: string[];
+  visionProvider?: string;
+  aiCouncil?: AiCouncilSummary;
 }
 
 export interface AnalysisStageEvent {
@@ -249,7 +300,15 @@ export interface AppUser {
 }
 
 export interface ApiHealthSummary {
-  name: 'GoldAPI' | 'Apify' | 'Gemini' | 'GPT' | 'Genspark' | 'ExperientialLabs' | 'NewsAPI';
+  name:
+    | 'GoldAPI'
+    | 'Apify'
+    | 'Gemini'
+    | 'GPT'
+    | 'Genspark'
+    | 'ExperientialLabs'
+    | 'CloudflareAI'
+    | 'NewsAPI';
   configured: boolean;
   maskedKey: string;
   status: ApiConnectionStatus;

@@ -27,6 +27,7 @@ import {
   getModelNameForProvider,
   reviewAnalysisWithGpt,
 } from './server/openaiService.ts';
+import { getCloudflareAiMaskedSummary } from './server/cloudflareAiService.ts';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -636,12 +637,16 @@ export async function createExpressApp(options?: { mountVite?: boolean }) {
     }
   });
 
-  // Safe GPT Secondary Validation Status & Endpoint (no API keys exposed)
+  // Safe GPT & Cloudflare Specialist AI Status Endpoint (no API keys exposed)
   app.get('/api/analyze/gpt-status', (_req, res) => {
     const summary = getGptPoolMaskedSummary();
+    const cfSummary = getCloudflareAiMaskedSummary();
     res.json({
       configured: summary.configured,
       model: summary.model,
+      cloudflareAiConfigured: cfSummary.configured,
+      cloudflareAiMode: cfSummary.mode,
+      cloudflareModelCount: cfSummary.modelCount,
     });
   });
 

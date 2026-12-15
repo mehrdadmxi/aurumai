@@ -2,6 +2,9 @@ import assert from 'node:assert/strict';
 import type { AddressInfo } from 'node:net';
 import test from 'node:test';
 import { createExpressApp } from '../../server.ts';
+import { clearNewsCacheForTests } from '../../server/newsService.ts';
+
+process.env.AURUM_SKIP_DISK_TRANSLATION_CACHE = '1';
 
 async function withServer<T>(fn: (baseUrl: string) => Promise<T>): Promise<T> {
   const app = await createExpressApp({ mountVite: false });
@@ -755,6 +758,7 @@ test('Express server /api/news?lang=fa translates long-ID RSS headlines into Per
 
   for (const k of envKeys) delete process.env[k];
   process.env.OPENAI_API_KEY = 'sk-test-fa-translation';
+  clearNewsCacheForTests();
 
   const recentRfc = new Date(Date.now() - 15 * 60_000).toUTCString();
   const longGuid = 'CBMi' + 'A'.repeat(240);
@@ -817,6 +821,332 @@ test('Express server /api/news?lang=fa translates long-ID RSS headlines into Per
       assert.equal(json.items.length, 1);
       assert.equal(json.items[0].id, longGuid);
       assert.match(json.items[0].headlineFa || '', /فدرال رزرو/);
+    });
+  } finally {
+    globalThis.fetch = originalFetch;
+    for (const k of envKeys) {
+      if (savedEnv[k] === undefined) delete process.env[k];
+      else process.env[k] = savedEnv[k];
+    }
+  }
+});
+
+test('Express server /api/analyze uses Cloudflare Vision specialists and convenes Entry-Point AI Council on BUY setup', async () => {
+  const envKeys = [
+    'GEMINI_API_KEY',
+    'GEMINI_API_KEYS',
+    'OPENAI_API_KEY',
+    'OPENAI_API_KEYS',
+    'GENSPARK_API_KEY',
+    'EXPERIENTIALLABS_API_KEY',
+    'CLOUDFLARE_ACCOUNT_ID',
+    'CLOUDFLARE_API_TOKEN',
+  ] as const;
+  const savedEnv = Object.fromEntries(envKeys.map((k) => [k, process.env[k]]));
+  const originalFetch = globalThis.fetch;
+
+  for (const k of envKeys) delete process.env[k];
+  process.env.CLOUDFLARE_ACCOUNT_ID = 'cf-acct-test-1234';
+  process.env.CLOUDFLARE_API_TOKEN = 'cf-token-test-abcd';
+
+  const seenModels: string[] = [];
+  const tinyPngBase64 =
+    'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO2nX4oAAAAASUVORK5CYII=';
+
+  try {
+    await withServer(async (baseUrl) => {
+      globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+        const target =
+          typeof input === 'string'
+            ? input
+            : input instanceof URL
+              ? input.toString()
+              : input.url;
+
+        if (target.startsWith('http://127.0.0.1:')) {
+          return originalFetch(input, init);
+        }
+
+        if (target.startsWith('https://xaus.com/api/v1/spot')) {
+          return new Response(
+            JSON.stringify({ spot_usd_oz: 2652.0, stale: false }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
+
+        if (target.startsWith('https://scanner.tradingview.com/')) {
+          return new Response(
+            JSON.stringify({ data: [{ s: 'OANDA:XAUUSD', d: [2652, 2645, 2660, 2640, 0.2, 5.0] }] }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
+
+        if (target.includes('/ai/v1/chat/completions')) {
+          const parsedBody = JSON.parse(String(init?.body || '{}')) as { model?: string };
+          const model = parsedBody.model || '';
+          seenModels.push(model);
+
+          if (model === '@cf/google/gemma-4-26b-a4b-it') {
+            return new Response(
+              JSON.stringify({
+                choices: [
+                  {
+                    message: {
+                      content: JSON.stringify({
+                        finalDecision: 'BUY',
+                        marketDirection: 'Bullish XAUUSD after 15M liquidity sweep',
+                        chartInspections: [
+                          {
+                            timeframeSlot: '1H',
+                            isFinancialChart: true,
+                            detectedSymbol: 'XAUUSD',
+                            isXauusdOrGold: true,
+                            detectedTimeframe: '1H',
+                            matchesSelectedSlot: true,
+                            isReadable: true,
+                            priceAxisVisible: true,
+                            timeAxisVisible: true,
+                            visibleIndicators: ['EMA 50'],
+                            appearsIncompleteOrStale: false,
+                            extractedCurrentPrice: 2652,
+                            notes: '1H bullish structure',
+                          },
+                        ],
+                        analysis1H: {
+                          mainTrend: 'Bullish',
+                          marketStructure: 'Higher highs & higher lows',
+                          importantLevels: '2640 demand, 2670 supply',
+                          technicalObservations: 'Strong momentum above 2645',
+                        },
+                        analysis15M: {
+                          marketStructure: 'BOS upward',
+                          liquidity: 'Swept SSL at 2646',
+                          bosChochMss: 'Bullish BOS at 2650',
+                          fvgOrderBlocks: '15M FVG 2648-2652',
+                          importantLevels: '2646 / 2668',
+                        },
+                        analysis5M: {
+                          entryConfirmation: 'Bullish engulfing from 5M FVG',
+                          candlestickConfirmation: 'Strong rejection wick + engulfing',
+                          entryZone: '2650 - 2652',
+                          setupValidity: 'Valid at current market',
+                        },
+                        tradingPlan: {
+                          entryZone: '2650 - 2652',
+                          entryPrice: 2651,
+                          stopLoss: 2643,
+                          takeProfit1: 2667,
+                          takeProfit2: 2675,
+                          takeProfit3: 2683,
+                          entryTimeframe: '5M',
+                          invalidationLevel: '2642',
+                          invalidationPrice: 2642,
+                          plannedVsCurrentNote: 'Aligned with live reference price',
+                        },
+                        scores: {
+                          priceAction: 8,
+                          marketStructure: 8,
+                          volume: null,
+                          candlestickConfirmation: 8,
+                          multiTimeframeAlignment: 9,
+                          fundamentalContext: null,
+                          explanations: {
+                            priceAction: 'Clean impulse',
+                            marketStructure: 'Aligned BOS',
+                            volume: 'N/A',
+                            candlestickConfirmation: '5M engulfing',
+                            multiTimeframeAlignment: '1H+15M+5M bullish',
+                            fundamentalContext: 'N/A',
+                          },
+                        },
+                        fundamentalContext: {
+                          relevantEvents: 'Unavailable',
+                          newsImpact: 'N/A',
+                          usdContext: 'Neutral',
+                          riskConditions: 'Standard SL risk',
+                        },
+                        setupInvalidation: '5M close below 2643 invalidates setup',
+                        detailedExplanation: {
+                          decisionReason: '1H bullish trend + 15M sweep + 5M trigger',
+                          supportingConfirmations: 'FVG + engulfing trigger',
+                          timeframeAlignment: 'Aligned across 1H, 15M, 5M',
+                          invalidationConditions: 'Break below 2643',
+                          priceProximityCheck: 'Entry sits 1 USD from live price',
+                        },
+                      }),
+                    },
+                  },
+                ],
+              }),
+              { status: 200, headers: { 'Content-Type': 'application/json' } }
+            );
+          }
+
+          return new Response(
+            JSON.stringify({
+              choices: [
+                {
+                  message: {
+                    content: JSON.stringify({
+                      stance: model.includes('glm') ? 'CAUTION' : 'APPROVE',
+                      confidence: model.includes('glm') ? 72 : 85,
+                      summary: `Specialist ${model} verified BUY entry near 2651 with 1:2 RR.`,
+                      keyRisk: 'Watch US session volatility around 2655.',
+                    }),
+                  },
+                },
+              ],
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
+
+        return new Response('Unavailable', { status: 503 });
+      }) as typeof fetch;
+
+      const statusRes = await originalFetch(`${baseUrl}/api/analyze/gpt-status`);
+      const statusJson = (await statusRes.json()) as {
+        cloudflareAiConfigured?: boolean;
+        cloudflareAiMode?: string;
+        cloudflareModelCount?: number;
+      };
+      assert.equal(statusJson.cloudflareAiConfigured, true);
+      assert.equal(statusJson.cloudflareAiMode, 'rest');
+      assert.equal(statusJson.cloudflareModelCount, 9);
+
+      const analyzeRes = await originalFetch(`${baseUrl}/api/analyze`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-client-id': 'cf-test-client' },
+        body: JSON.stringify({
+          language: 'en',
+          skipGptReview: true,
+          charts: [
+            { timeframe: '1H', fileName: '1h.png', mimeType: 'image/png', sizeBytes: 120, base64: tinyPngBase64 },
+            { timeframe: '15M', fileName: '15m.png', mimeType: 'image/png', sizeBytes: 120, base64: tinyPngBase64 },
+            { timeframe: '5M', fileName: '5m.png', mimeType: 'image/png', sizeBytes: 120, base64: tinyPngBase64 },
+          ],
+        }),
+      });
+      assert.equal(analyzeRes.status, 200);
+      const ndjson = await analyzeRes.text();
+      const lines = ndjson
+        .split('\n')
+        .map((l) => l.trim())
+        .filter(Boolean)
+        .map((l) => JSON.parse(l) as { type: string; report?: { decision: string; visionProvider?: string; aiCouncil?: { triggered: boolean; totalModels: number; approveCount: number; verdicts: Array<{ modelId: string }> } } });
+
+      const completeEvt = lines.find((e) => e.type === 'complete');
+      assert.ok(completeEvt?.report);
+      assert.equal(completeEvt.report.decision, 'BUY');
+      assert.equal(completeEvt.report.visionProvider, '@cf/google/gemma-4-26b-a4b-it');
+      assert.ok(completeEvt.report.aiCouncil?.triggered);
+      assert.ok((completeEvt.report.aiCouncil?.totalModels || 0) >= 5);
+      assert.ok(seenModels.includes('@cf/qwen/qwen3.8-27b'));
+      assert.ok(seenModels.includes('@cf/meta/llama-3.3-70b-instruct-fp8-fast'));
+      assert.ok(seenModels.includes('@cf/openai/gpt-oss-20b'));
+      assert.ok(seenModels.includes('@cf/qwen/qwen2.5-coder-32b-instruct'));
+      assert.ok(seenModels.includes('@cf/zai-org/glm-4.7-flash'));
+      assert.ok(seenModels.includes('@cf/moondream/moondream3.1-9B-A2B'));
+    });
+  } finally {
+    globalThis.fetch = originalFetch;
+    for (const k of envKeys) {
+      if (savedEnv[k] === undefined) delete process.env[k];
+      else process.env[k] = savedEnv[k];
+    }
+  }
+});
+
+test('Express server /api/news?lang=fa falls back to Cloudflare Llama 3.1 8B Ultra-Fast when Gemini and GPT are unavailable', async () => {
+  const envKeys = [
+    'GEMINI_API_KEY',
+    'GEMINI_API_KEYS',
+    'OPENAI_API_KEY',
+    'OPENAI_API_KEYS',
+    'GENSPARK_API_KEY',
+    'GENSPARK_API_KEYS',
+    'EXPERIENTIALLABS_API_KEY',
+    'EXPERIENTIALLABS_API_KEYS',
+    'EXPLABS_API_KEY',
+    'EXPLABS_API_KEYS',
+    'XPL_API_KEY',
+    'XPL_API_KEYS',
+    'MARKETAUX_API_KEY',
+    'MARKETAUX_API_KEYS',
+    'NEWS_API_KEY',
+    'CLOUDFLARE_ACCOUNT_ID',
+    'CLOUDFLARE_API_TOKEN',
+  ] as const;
+  const savedEnv = Object.fromEntries(envKeys.map((k) => [k, process.env[k]]));
+  const originalFetch = globalThis.fetch;
+
+  for (const k of envKeys) delete process.env[k];
+  process.env.CLOUDFLARE_ACCOUNT_ID = 'cf-news-acct';
+  process.env.CLOUDFLARE_API_TOKEN = 'cf-news-token';
+  clearNewsCacheForTests();
+
+  const recentRfc = new Date(Date.now() - 10 * 60_000).toUTCString();
+  let usedCfFastModel = '';
+
+  try {
+    await withServer(async (baseUrl) => {
+      globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+        const target =
+          typeof input === 'string'
+            ? input
+            : input instanceof URL
+              ? input.toString()
+              : input.url;
+
+        if (target.startsWith('http://127.0.0.1:')) {
+          return originalFetch(input, init);
+        }
+
+        if (target.startsWith('https://news.google.com/rss/search')) {
+          return new Response(
+            `<?xml version="1.0"?><rss version="2.0"><channel>
+              <item><title>Gold holds gains ahead of US CPI inflation report - Reuters</title><link>https://news.google.com/rss/articles/cf-news-1</link><guid>cf-news-1</guid><pubDate>${recentRfc}</pubDate><source>Reuters</source></item>
+            </channel></rss>`,
+            { status: 200, headers: { 'Content-Type': 'application/xml' } }
+          );
+        }
+
+        if (target.includes('/ai/v1/chat/completions')) {
+          const parsedBody = JSON.parse(String(init?.body || '{}')) as { model?: string };
+          usedCfFastModel = parsedBody.model || '';
+          return new Response(
+            JSON.stringify({
+              choices: [
+                {
+                  message: {
+                    content: JSON.stringify({
+                      translations: [
+                        {
+                          id: '1',
+                          headlineFa: 'تثبیت رشد قیمت طلا پیش از انتشار گزارش تورم CPI آمریکا',
+                        },
+                      ],
+                    }),
+                  },
+                },
+              ],
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
+
+        return new Response('Unavailable', { status: 503 });
+      }) as typeof fetch;
+
+      const res = await originalFetch(`${baseUrl}/api/news?lang=fa&refresh=1`);
+      assert.equal(res.status, 200);
+      const json = (await res.json()) as {
+        status: string;
+        items: Array<{ id: string; headlineFa?: string }>;
+      };
+      assert.equal(json.status, 'connected');
+      assert.equal(usedCfFastModel, '@cf/meta/llama-3.1-8b-instruct-fast');
+      assert.match(json.items[0]?.headlineFa || '', /تورم CPI/);
     });
   } finally {
     globalThis.fetch = originalFetch;

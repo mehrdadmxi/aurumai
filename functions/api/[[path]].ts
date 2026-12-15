@@ -20,6 +20,7 @@ import {
   getModelNameForProvider,
   reviewAnalysisWithGpt,
 } from '../../server/openaiService.ts';
+import { getCloudflareAiMaskedSummary } from '../../server/cloudflareAiService.ts';
 import type { PagesContext, PagesEnv } from '../_shared/types.ts';
 
 const MAX_JSON_BYTES = 48 * 1024 * 1024;
@@ -313,9 +314,13 @@ export async function handleApiRequest(context: PagesContext): Promise<Response>
 
     if (method === 'GET' && path === '/api/analyze/gpt-status') {
       const summary = getGptPoolMaskedSummary();
+      const cfSummary = getCloudflareAiMaskedSummary();
       return jsonResponse({
         configured: summary.configured,
         model: summary.model,
+        cloudflareAiConfigured: cfSummary.configured,
+        cloudflareAiMode: cfSummary.mode,
+        cloudflareModelCount: cfSummary.modelCount,
       });
     }
 

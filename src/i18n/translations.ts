@@ -117,6 +117,13 @@ export const translations = {
       gptValidationStage: 'در حال اجرای لایه اعتبارسنجی ثانویه GPT روی نتایج Gemini Vision...',
       gptValidationWarning:
         'اعتبارسنجی ثانویه GPT تکمیل نشد، اما گزارش اصلی Gemini Vision بدون تغییر حفظ گردید.',
+      specialistsTitle: 'تیم هوش مصنوعی‌های رایگان متخصص چارت و همفکری نقطه ورود (Cloudflare AI)',
+      specialistsDesc:
+        'علاوه بر Gemini و سرویس پشتیبان، بهترین مدل‌های تخصصی برای آنالیز تصویر چارت و همفکری در لحظه پیدا شدن نقطه ورود (BUY / SELL) به‌صورت خودکار همکاری می‌کنند:',
+      specialistsVisionLabel: 'متخصصان آنالیز عکس چارت (Vision)',
+      specialistsCouncilLabel: 'شورای همفکری تخصصی نقطه ورود (Technical Council)',
+      specialistsActiveBadge: 'متصل و آماده همفکری',
+      specialistsStandbyBadge: 'آماده در استقرار Cloudflare AI / توکن',
     },
     report: {
       title: 'گزارش جامع تحلیل هوش مصنوعی XAUUSD',
@@ -173,6 +180,19 @@ export const translations = {
       inspectionTitle: 'نتیجه بازرسی هوشمند تصاویر چارت',
       noReportTitle: 'گزارشی انتخاب نشده است',
       noReportSub: 'یک تحلیل جدید انجام دهید یا از بخش تاریخچه یکی از گزارش‌های قبلی را باز کنید.',
+      council: {
+        sectionTitle: 'شورای همفکری تخصصی هوش مصنوعی برای نقطه ورود',
+        primaryVisionLabel: 'تحلیلگر اصلی چارت',
+        consensusLabel: 'درصد اجماع شورا',
+        approveLabel: 'تایید ورود',
+        cautionLabel: 'نیاز به احتیاط',
+        rejectLabel: 'مخالف ورود',
+        confidenceLabel: 'اطمینان',
+        riskLabel: 'ریسک کلیدی',
+        stanceApprove: 'تایید ورود',
+        stanceCaution: 'احتیاط',
+        stanceReject: 'رد ورود',
+      },
     },
     signals: {
       title: 'سیگنال‌های معاملاتی XAUUSD',
@@ -469,6 +489,13 @@ export const translations = {
       gptValidationStage: 'Running secondary GPT validation layer on Gemini Vision results...',
       gptValidationWarning:
         'Secondary GPT validation could not be completed; Gemini Vision’s primary report was preserved.',
+      specialistsTitle: 'Free Specialist Vision & Entry-Point AI Council (Cloudflare Workers AI)',
+      specialistsDesc:
+        'Alongside Gemini and cloud backups, dedicated specialist models inspect chart images and convene automatically as a Technical Entry Council whenever a BUY or SELL setup is detected:',
+      specialistsVisionLabel: 'Chart Image Vision Specialists',
+      specialistsCouncilLabel: 'Entry-Point Technical Council',
+      specialistsActiveBadge: 'Connected & Ready',
+      specialistsStandbyBadge: 'Ready via Cloudflare Pages AI Binding / Token',
     },
     report: {
       title: 'Aurum AI XAUUSD Analysis Report',
@@ -525,6 +552,19 @@ export const translations = {
       inspectionTitle: 'Automated Chart Pre-Inspection',
       noReportTitle: 'No Analysis Report Selected',
       noReportSub: 'Run a new three-chart analysis or open a previous record from Analysis History.',
+      council: {
+        sectionTitle: 'Multi-AI Entry-Point Deliberation Council',
+        primaryVisionLabel: 'Primary Chart Engine',
+        consensusLabel: 'Council Consensus',
+        approveLabel: 'Approve',
+        cautionLabel: 'Caution',
+        rejectLabel: 'Reject',
+        confidenceLabel: 'Confidence',
+        riskLabel: 'Key Risk',
+        stanceApprove: 'APPROVE',
+        stanceCaution: 'CAUTION',
+        stanceReject: 'REJECT',
+      },
     },
     signals: {
       title: 'XAUUSD Trading Signals',

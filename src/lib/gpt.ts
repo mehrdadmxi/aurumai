@@ -1,14 +1,19 @@
 import type { AnalysisReport, Language } from '../types.ts';
+import { synthesizeAiCouncilVerdicts } from './aiCouncil.ts';
 import { retryWithBackoff, TransientHttpStatusError } from './retry.ts';
 
 export interface GptValidationStatus {
   configured: boolean;
   model: string;
+  cloudflareAiConfigured?: boolean;
+  cloudflareAiMode?: 'binding' | 'rest' | 'none';
+  cloudflareModelCount?: number;
 }
 
 export interface GptValidationResponse {
   ok: boolean;
   configured: boolean;
+  provider?: string;
   model?: string;
   alignmentConfirmed: boolean;
   verificationNote: string;
@@ -45,6 +50,15 @@ export async function getGptValidationStatus(): Promise<GptValidationStatus> {
     return {
       configured: Boolean(payload.configured),
       model: typeof payload.model === 'string' && payload.model.trim() ? payload.model : 'gpt-4o-mini',
+      ...(typeof payload.cloudflareAiConfigured === 'boolean'
+        ? { cloudflareAiConfigured: payload.cloudflareAiConfigured }
+        : {}),
+      ...(payload.cloudflareAiMode !== undefined
+        ? { cloudflareAiMode: payload.cloudflareAiMode }
+        : {}),
+      ...(typeof payload.cloudflareModelCount === 'number'
+        ? { cloudflareModelCount: payload.cloudflareModelCount }
+        : {}),
     };
   } catch {
     return { configured: false, model: 'gpt-4o-mini' };
@@ -156,6 +170,41 @@ export function applyGptValidationToReport(
       : prevRisk || validation.riskAdvisory
     : prevRisk;
 
+  const providerLabel = validation.provider || 'GPT';
+  const modelLabel = validation.model || 'gpt-4o-mini';
+  let nextAiCouncil = report.aiCouncil;
+  if (report.decision !== 'NO TRADE' && validation.verificationNote) {
+    const cloudProvider: 'GPT' | 'Genspark' | 'ExperientialLabs' =
+      providerLabel === 'Genspark'
+        ? 'Genspark'
+        : providerLabel === 'ExperientialLabs'
+          ? 'ExperientialLabs'
+          : 'GPT';
+    const existingVerdicts = report.aiCouncil?.verdicts ?? [];
+    const filteredVerdicts = existingVerdicts.filter((v) => !v.id.startsWith('cloud-gpt') && v.provider !== cloudProvider);
+    const updatedVerdicts = [
+      ...filteredVerdicts,
+      {
+        id: `cloud-${cloudProvider.toLowerCase()}`,
+        modelId: modelLabel,
+        displayName: `${providerLabel} (${modelLabel})`,
+        provider: cloudProvider,
+        role: 'cloud_auditor' as const,
+        roleTitleFa: 'ممیز ارشد هوش مصنوعی ابری و مدیریت ریسک',
+        roleTitleEn: 'Senior Cloud AI & Risk Auditor',
+        stance: validation.alignmentConfirmed ? ('APPROVE' as const) : ('CAUTION' as const),
+        confidence: validation.alignmentConfirmed ? 84 : 62,
+        summary: validation.verificationNote,
+        keyRisk: validation.riskAdvisory || '',
+      },
+    ];
+    nextAiCouncil = synthesizeAiCouncilVerdicts({
+      entryDirection: report.decision,
+      visionPrimaryModel: report.visionProvider || 'gemini-3.1-flash-lite',
+      verdicts: updatedVerdicts,
+    });
+  }
+
   return {
     ...report,
     fundamentalContext: {
@@ -166,5 +215,6 @@ export function applyGptValidationToReport(
       ...report.detailedExplanation,
       supportingConfirmations: nextConfirmations,
     },
+    ...(nextAiCouncil ? { aiCouncil: nextAiCouncil } : {}),
   };
 }

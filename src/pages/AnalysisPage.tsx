@@ -2,13 +2,16 @@ import type { ChangeEvent, DragEvent } from 'react';
 import { useEffect, useRef, useState } from 'react';
 import {
   AlertCircle,
+  BrainCircuit,
   CheckCircle2,
+  Eye,
   Loader2,
   RefreshCw,
   ShieldCheck,
   Trash2,
   Upload,
 } from 'lucide-react';
+import { CLOUDFLARE_FREE_SPECIALIST_MODELS } from '../lib/aiCouncil.ts';
 import type {
   AnalysisReport,
   AnalysisStageEvent,
@@ -510,6 +513,83 @@ export function AnalysisPage({ language, onAnalysisComplete }: AnalysisPageProps
             )}
           </div>
         </label>
+      </section>
+
+      {/* Cloudflare Free Specialist Vision & Entry-Point Council Roster */}
+      <section className="aurum-glass rounded-xl p-5 border border-[#D4AF37]/20 space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <BrainCircuit className="w-4 h-4 text-[#D4AF37]" />
+            <h2 className="text-sm font-semibold text-[#F3E5AB]">{t.specialistsTitle}</h2>
+          </div>
+          <span
+            className={`text-[11px] font-medium px-2.5 py-0.5 rounded-md border ${
+              gptStatus.cloudflareAiConfigured
+                ? 'border-emerald-500/35 bg-emerald-950/35 text-emerald-300'
+                : 'border-[#D4AF37]/25 bg-[#D4AF37]/10 text-[#F3E5AB]'
+            }`}
+          >
+            {gptStatus.cloudflareAiConfigured ? t.specialistsActiveBadge : t.specialistsStandbyBadge}
+          </span>
+        </div>
+
+        <p className="text-xs text-[#9A9891] leading-relaxed">{t.specialistsDesc}</p>
+
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+          <div className="rounded-lg border border-white/10 bg-black/30 p-3.5 space-y-2.5">
+            <div className="flex items-center gap-2 text-xs font-semibold text-[#F5F2EB]">
+              <Eye className="w-3.5 h-3.5 text-[#D4AF37]" />
+              <span>{t.specialistsVisionLabel}</span>
+            </div>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+              {CLOUDFLARE_FREE_SPECIALIST_MODELS.filter((m) => m.category === 'vision').map((m) => (
+                <div
+                  key={m.key}
+                  className="p-2.5 rounded-lg border border-white/10 bg-white/[0.02] space-y-1"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs font-semibold text-[#F3E5AB] truncate">
+                      {m.displayName}
+                    </span>
+                    <span dir="ltr" className="text-[10px] font-mono-num text-[#9A9891] shrink-0">
+                      {m.contextLabel}
+                    </span>
+                  </div>
+                  <p className="text-[11px] text-[#9A9891] leading-snug">
+                    {language === 'fa' ? m.roleTitleFa : m.roleTitleEn}
+                  </p>
+                </div>
+              ))}
+            </div>
+          </div>
+
+          <div className="rounded-lg border border-white/10 bg-black/30 p-3.5 space-y-2.5">
+            <div className="flex items-center gap-2 text-xs font-semibold text-[#F5F2EB]">
+              <BrainCircuit className="w-3.5 h-3.5 text-[#D4AF37]" />
+              <span>{t.specialistsCouncilLabel}</span>
+            </div>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+              {CLOUDFLARE_FREE_SPECIALIST_MODELS.filter((m) => m.category !== 'vision').map((m) => (
+                <div
+                  key={m.key}
+                  className="p-2.5 rounded-lg border border-white/10 bg-white/[0.02] space-y-1"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs font-semibold text-[#F3E5AB] truncate">
+                      {m.displayName}
+                    </span>
+                    <span dir="ltr" className="text-[10px] font-mono-num text-[#9A9891] shrink-0">
+                      {m.contextLabel}
+                    </span>
+                  </div>
+                  <p className="text-[11px] text-[#9A9891] leading-snug">
+                    {language === 'fa' ? m.roleTitleFa : m.roleTitleEn}
+                  </p>
+                </div>
+              ))}
+            </div>
+          </div>
+        </div>
       </section>
 
       {/* Primary Analyze Submit */}

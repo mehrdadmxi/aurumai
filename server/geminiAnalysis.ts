@@ -1,5 +1,6 @@
 import { ThinkingLevel, Type } from '@google/genai/web';
 import type {
+  AiCouncilMemberVerdict,
   AnalysisReport,
   ChartInspectionResult,
   GoldMarketData,
@@ -8,6 +9,12 @@ import type {
   SignalDecision,
   TimeframeSlot,
 } from '../src/types.ts';
+import {
+  clampConfidence,
+  extractJsonObjectFromModelText,
+  normalizeCouncilStance,
+  synthesizeAiCouncilVerdicts,
+} from '../src/lib/aiCouncil.ts';
 import {
   calculateOverallTechnicalScore,
   classifyGeminiRetryAction,
@@ -25,9 +32,15 @@ import {
   getExperientialLabsApiKeys,
   getGensparkApiKeys,
   getGptApiKeys,
+  getModelNameForProvider,
   getOpenAiOnlyKeys,
   reviewAnalysisWithGpt,
 } from './openaiService.ts';
+import {
+  analyzeChartsWithCloudflareVision,
+  hasCloudflareAiAccess,
+  runCloudflareEntryCouncil,
+} from './cloudflareAiService.ts';
 import { fetchGoldReferencePrice } from './goldApi.ts';
 import { getApifyStatus, runApifySupplementarySync } from './apifyService.ts';
 import { fetchMacroGoldNews } from './newsService.ts';
@@ -329,7 +342,8 @@ export async function runMultiTimeframeAnalysis(params: {
 
   const hasGemini = getGeminiApiKeys().length > 0;
   const hasGpt = getGptApiKeys().length > 0;
-  if (!hasGemini && !hasGpt) {
+  const hasCloudflareAi = hasCloudflareAiAccess();
+  if (!hasGemini && !hasGpt && !hasCloudflareAi) {
     runtimeStore.recordApiError(
       'Gemini',
       'GEMINI_API_KEY / GEMINI_API_KEYS is not configured in environment secrets.',
@@ -337,7 +351,7 @@ export async function runMultiTimeframeAnalysis(params: {
     );
     throw Object.assign(
       new Error(
-        'AI Vision service is not configured (missing GEMINI_API_KEY, OPENAI_API_KEY, GENSPARK_API_KEY, or EXPERIENTIALLABS_API_KEY in server secrets).'
+        'AI Vision service is not configured (missing GEMINI_API_KEY, OPENAI_API_KEY, GENSPARK_API_KEY, EXPERIENTIALLABS_API_KEY, or Cloudflare Workers AI).'
       ),
       { code: 'GEMINI_NOT_CONFIGURED' }
     );
@@ -468,6 +482,9 @@ Execution Checklist:
 
   let parsedRaw: Record<string, unknown>;
   let usedGptPrimary = false;
+  let usedGeminiPrimary = false;
+  let primaryVisionLabel = 'gemini-3.1-flash-lite';
+  let moondreamScoutNote = '';
   try {
     const sharedParts = [
       {
@@ -534,6 +551,7 @@ Execution Checklist:
     if (hasGemini) {
       try {
         let response;
+        let usedGemModel = 'gemini-3.1-flash-lite';
         try {
           response = await runWithModel('gemini-3.1-flash-lite', ThinkingLevel.MEDIUM, 22_000, {
             maxTotalMs: 36_000,
@@ -544,6 +562,7 @@ Execution Checklist:
           if (classifyGeminiRetryAction(primaryMsg) === 'fatal' && !primaryMsg.includes('404')) {
             throw primaryErr;
           }
+          usedGemModel = 'gemini-4-hydrogen';
           response = await runWithModel('gemini-4-hydrogen', ThinkingLevel.LOW, 28_000, {
             maxTotalMs: 45_000,
           });
@@ -554,6 +573,8 @@ Execution Checklist:
           throw new Error('Gemini returned an empty analysis response.');
         }
         parsedFromGemini = JSON.parse(jsonText) as Record<string, unknown>;
+        primaryVisionLabel = usedGemModel;
+        usedGeminiPrimary = true;
         runtimeStore.recordApiSuccess('Gemini');
       } catch (gemErr) {
         geminiFailure = gemErr;
@@ -562,53 +583,94 @@ Execution Checklist:
       }
     }
 
+    let parsedFromBackup: Record<string, unknown> | null = null;
+    let backupFailure: unknown = null;
+
     if (parsedFromGemini) {
       parsedRaw = parsedFromGemini;
-    } else if (hasGpt) {
-      callbacks.onStage(
-        4,
-        totalStages,
-        'finding_5m_entry',
-        language === 'fa'
-          ? 'محدودیت یا خطای Gemini؛ در حال انتقال خودکار تحلیل چارت‌ها به هوش مصنوعی پشتیبان (GPT / Genspark / ExperientialLabs)...'
-          : 'Gemini unavailable or rate-limited; automatically switching to backup AI Vision (GPT / Genspark / ExperientialLabs)...'
-      );
-      let activeBackupProvider: BackupAiProvider =
-        getOpenAiOnlyKeys().length > 0
-          ? 'GPT'
-          : getGensparkApiKeys().length > 0
-            ? 'Genspark'
-            : getExperientialLabsApiKeys().length > 0
-              ? 'ExperientialLabs'
-              : 'GPT';
-      try {
-        parsedRaw = await analyzeChartsWithGpt({
-          charts: [
-            { timeframe: '1H', mimeType: chart1H.mimeType, dataUrl: toDataUrl(chart1H) },
-            { timeframe: '15M', mimeType: chart15M.mimeType, dataUrl: toDataUrl(chart15M) },
-            { timeframe: '5M', mimeType: chart5M.mimeType, dataUrl: toDataUrl(chart5M) },
-          ],
-          systemInstruction: GEMINI_SYSTEM_INSTRUCTION,
-          userPrompt,
-          callbacks: {
-            onProviderSuccess: (provider) => {
-              activeBackupProvider = provider;
-              runtimeStore.recordApiSuccess(provider);
-            },
-            onProviderError: (provider, message) => {
-              activeBackupProvider = provider;
-              runtimeStore.recordApiError(provider, message, 'error');
-            },
-          },
-        });
-        usedGptPrimary = true;
-      } catch (gptErr) {
-        const gptMsg = gptErr instanceof Error ? gptErr.message : 'Backup AI Vision fallback failed.';
-        runtimeStore.recordApiError(activeBackupProvider, gptMsg, 'error');
-        throw geminiFailure || gptErr;
-      }
     } else {
-      throw geminiFailure || new Error('No AI analysis provider succeeded.');
+      if (hasGpt) {
+        callbacks.onStage(
+          4,
+          totalStages,
+          'finding_5m_entry',
+          language === 'fa'
+            ? 'محدودیت یا خطای Gemini؛ در حال انتقال تحلیل چارت‌ها به هوش مصنوعی پشتیبان (GPT / Genspark / ExperientialLabs)...'
+            : 'Gemini unavailable or rate-limited; switching to backup AI Vision (GPT / Genspark / ExperientialLabs)...'
+        );
+        let activeBackupProvider: BackupAiProvider =
+          getOpenAiOnlyKeys().length > 0
+            ? 'GPT'
+            : getGensparkApiKeys().length > 0
+              ? 'Genspark'
+              : getExperientialLabsApiKeys().length > 0
+                ? 'ExperientialLabs'
+                : 'GPT';
+        try {
+          parsedFromBackup = await analyzeChartsWithGpt({
+            charts: [
+              { timeframe: '1H', mimeType: chart1H.mimeType, dataUrl: toDataUrl(chart1H) },
+              { timeframe: '15M', mimeType: chart15M.mimeType, dataUrl: toDataUrl(chart15M) },
+              { timeframe: '5M', mimeType: chart5M.mimeType, dataUrl: toDataUrl(chart5M) },
+            ],
+            systemInstruction: GEMINI_SYSTEM_INSTRUCTION,
+            userPrompt,
+            callbacks: {
+              onProviderSuccess: (provider) => {
+                activeBackupProvider = provider;
+                runtimeStore.recordApiSuccess(provider);
+              },
+              onProviderError: (provider, message) => {
+                activeBackupProvider = provider;
+                runtimeStore.recordApiError(provider, message, 'error');
+              },
+            },
+          });
+          usedGptPrimary = true;
+          primaryVisionLabel = `${activeBackupProvider} (${getModelNameForProvider(activeBackupProvider)})`;
+        } catch (gptErr) {
+          backupFailure = gptErr;
+          const gptMsg = gptErr instanceof Error ? gptErr.message : 'Backup AI Vision fallback failed.';
+          runtimeStore.recordApiError(activeBackupProvider, gptMsg, 'error');
+        }
+      }
+
+      if (parsedFromBackup) {
+        parsedRaw = parsedFromBackup;
+      } else if (hasCloudflareAi) {
+        callbacks.onStage(
+          4,
+          totalStages,
+          'finding_5m_entry',
+          language === 'fa'
+            ? 'در حال اجرای تحلیل تخصصی تصاویر چارت با مدل‌های رایگان Cloudflare Vision (Gemma 4 26B / Qwen 3.8 27B / Llama 4 Scout / Moondream 3.1)...'
+            : 'Analyzing charts with Cloudflare Vision specialists (Gemma 4 26B / Qwen 3.8 27B / Llama 4 Scout / Moondream 3.1)...'
+        );
+        try {
+          const cfResult = await analyzeChartsWithCloudflareVision({
+            charts: [
+              { timeframe: '1H', mimeType: chart1H.mimeType, dataUrl: toDataUrl(chart1H) },
+              { timeframe: '15M', mimeType: chart15M.mimeType, dataUrl: toDataUrl(chart15M) },
+              { timeframe: '5M', mimeType: chart5M.mimeType, dataUrl: toDataUrl(chart5M) },
+            ],
+            systemInstruction: GEMINI_SYSTEM_INSTRUCTION,
+            userPrompt,
+            onModelSuccess: () => {
+              runtimeStore.recordApiSuccess('CloudflareAI');
+            },
+            onModelError: (modelId, msg) => {
+              runtimeStore.recordApiError('CloudflareAI', `${modelId}: ${msg}`, 'error');
+            },
+          });
+          parsedRaw = cfResult.parsedRaw;
+          primaryVisionLabel = cfResult.modelId;
+          moondreamScoutNote = cfResult.moondreamScoutNote;
+        } catch (cfErr) {
+          throw geminiFailure || backupFailure || cfErr;
+        }
+      } else {
+        throw geminiFailure || backupFailure || new Error('No AI analysis provider succeeded.');
+      }
     }
   } catch (err) {
     const rawMsg = err instanceof Error ? err.message : 'AI Vision request failed.';
@@ -726,8 +788,13 @@ Execution Checklist:
 
   let gptSecondOpinionNote = '';
   let gptRiskAdvisory = '';
-  if (!skipGptReview && !usedGptPrimary && hasGpt) {
+  const councilVerdicts: AiCouncilMemberVerdict[] = [];
+
+  const runCloudGptCouncilMember = async (): Promise<void> => {
+    if (usedGptPrimary || !hasGpt) return;
+    if (skipGptReview && finalDecision === 'NO TRADE') return;
     let reviewProvider = 'GPT' as BackupAiProvider;
+    const start = Date.now();
     try {
       const review = await reviewAnalysisWithGpt({
         language,
@@ -756,13 +823,15 @@ Execution Checklist:
           },
         },
       });
+
+      const providerLabel =
+        reviewProvider === 'Genspark'
+          ? 'Genspark'
+          : reviewProvider === 'ExperientialLabs'
+            ? 'ExperientialLabs'
+            : 'GPT';
+
       if (review.verificationNote) {
-        const providerLabel =
-          reviewProvider === 'Genspark'
-            ? 'Genspark'
-            : reviewProvider === 'ExperientialLabs'
-              ? 'ExperientialLabs'
-              : 'GPT';
         const prefix =
           language === 'fa'
             ? review.alignmentConfirmed
@@ -776,10 +845,143 @@ Execution Checklist:
       if (review.riskAdvisory) {
         gptRiskAdvisory = review.riskAdvisory;
       }
+
+      if (finalDecision !== 'NO TRADE' && review.verificationNote) {
+        councilVerdicts.push({
+          id: `cloud-${reviewProvider.toLowerCase()}`,
+          modelId: getModelNameForProvider(reviewProvider),
+          displayName: `${providerLabel} (${getModelNameForProvider(reviewProvider)})`,
+          provider: reviewProvider,
+          role: 'cloud_auditor',
+          roleTitleFa: 'ممیز ارشد هوش مصنوعی ابری و مدیریت ریسک',
+          roleTitleEn: 'Senior Cloud AI & Risk Auditor',
+          stance: review.alignmentConfirmed ? 'APPROVE' : 'CAUTION',
+          confidence: review.alignmentConfirmed ? 84 : 62,
+          summary: review.verificationNote,
+          keyRisk: review.riskAdvisory || '',
+          latencyMs: Date.now() - start,
+        });
+      }
     } catch {
-      // Provider errors are already recorded via callbacks; second-opinion review is optional.
+      // Provider errors recorded via callbacks; second-opinion review is optional.
     }
+  };
+
+  const runGeminiCouncilAuditor = async (): Promise<void> => {
+    if (usedGeminiPrimary || !hasGemini || finalDecision === 'NO TRADE') return;
+    const start = Date.now();
+    try {
+      const gemPrompt = `${
+        language === 'fa'
+          ? 'Write summary and keyRisk concisely in Persian (Farsi) trading terminology.'
+          : 'Write summary and keyRisk concisely in English trading terminology.'
+      }
+Evaluate XAUUSD ${finalDecision} Entry=${entryPrice ?? 'N/A'}, SL=${stopLoss ?? 'N/A'}, TP1=${
+        takeProfit1 ?? 'N/A'
+      }, RR=${validity.rrRatio?.toFixed(2) ?? 'N/A'}.
+1H: ${String(a1h.mainTrend || '')}
+15M: ${String(a15m.bosChochMss || '')}
+5M: ${String(a5m.entryConfirmation || '')}
+Return ONLY valid JSON: {"stance":"APPROVE"|"CAUTION"|"REJECT","confidence":0-100,"summary":"...","keyRisk":"..."}`;
+
+      const gemRes = await executeWithGeminiKeyPool(
+        (ai, { abortSignal }) =>
+          ai.models.generateContent({
+            model: 'gemini-3.5-flash-lite',
+            contents: gemPrompt,
+            config: {
+              thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL },
+              responseMimeType: 'application/json',
+              ...(abortSignal ? { abortSignal } : {}),
+            },
+          }),
+        { modelScope: 'gemini-3.5-flash-lite', timeoutMs: 8_000, maxTotalMs: 9_000 }
+      );
+      const parsedGem = extractJsonObjectFromModelText(gemRes.text ?? '');
+      const summary = String(parsedGem.summary || '').trim();
+      if (summary) {
+        runtimeStore.recordApiSuccess('Gemini');
+        councilVerdicts.push({
+          id: 'cloud-gemini',
+          modelId: 'gemini-3.5-flash-lite',
+          displayName: 'Gemini 3.5 Flash Lite',
+          provider: 'Gemini',
+          role: 'cloud_auditor',
+          roleTitleFa: 'هوش مصنوعی ابری همفکر (Gemini)',
+          roleTitleEn: 'Cloud AI Entry Co-Strategist (Gemini)',
+          stance: normalizeCouncilStance(parsedGem.stance),
+          confidence: clampConfidence(parsedGem.confidence, 82),
+          summary,
+          keyRisk: String(parsedGem.keyRisk || '').trim(),
+          latencyMs: Date.now() - start,
+        });
+      }
+    } catch {
+      // Optional council auditor
+    }
+  };
+
+  if (finalDecision !== 'NO TRADE' && (hasCloudflareAi || (!skipGptReview && hasGpt) || (!usedGeminiPrimary && hasGemini))) {
+    callbacks.onStage(
+      7,
+      totalStages,
+      'entry_council',
+      language === 'fa'
+        ? 'نقطه ورود شناسایی شد! در حال همفکری تخصصی هوش مصنوعی‌های چارت و تکنیکال (Gemma 4، Qwen 3.8، Moondream 3.1، Llama 3.3 70B، GPT-OSS 20B، Qwen 2.5 32B، GLM 4.7)...'
+        : 'Entry setup found! Convening specialist Chart & Technical AI Council (Gemma 4, Qwen 3.8, Moondream 3.1, Llama 3.3 70B, GPT-OSS 20B, Qwen 2.5 32B, GLM 4.7)...'
+    );
+
+    const [cfVerdicts] = await Promise.all([
+      hasCloudflareAi
+        ? runCloudflareEntryCouncil({
+            language,
+            primaryVisionModelId: primaryVisionLabel,
+            charts: [
+              { timeframe: '1H', dataUrl: toDataUrl(chart1H) },
+              { timeframe: '15M', dataUrl: toDataUrl(chart15M) },
+              { timeframe: '5M', dataUrl: toDataUrl(chart5M) },
+            ],
+            decision: finalDecision,
+            marketDirection: String(parsedRaw.marketDirection || ''),
+            entryPrice,
+            stopLoss,
+            takeProfit1,
+            takeProfit2,
+            takeProfit3,
+            rrRatio: validity.rrRatio,
+            goldReferencePrice: goldData.price,
+            analysis1H: `${String(a1h.mainTrend || '')} | ${String(a1h.marketStructure || '')}`,
+            analysis15M: `${String(a15m.marketStructure || '')} | ${String(a15m.bosChochMss || '')}`,
+            analysis5M: `${String(a5m.entryConfirmation || '')} | ${String(a5m.candlestickConfirmation || '')}`,
+            newsSummary:
+              newsState.items.length > 0
+                ? newsState.items
+                    .slice(0, 3)
+                    .map((n) => `${n.headline} (${n.goldImpact})`)
+                    .join(' | ')
+                : 'Unavailable',
+          })
+        : Promise.resolve([]),
+      !skipGptReview ? runCloudGptCouncilMember() : Promise.resolve(),
+      runGeminiCouncilAuditor(),
+    ]);
+
+    if (cfVerdicts.length > 0) {
+      runtimeStore.recordApiSuccess('CloudflareAI');
+      councilVerdicts.push(...cfVerdicts);
+    }
+  } else if (!skipGptReview && !usedGptPrimary && hasGpt) {
+    await runCloudGptCouncilMember();
   }
+
+  const aiCouncil =
+    finalDecision !== 'NO TRADE' && councilVerdicts.length > 0
+      ? synthesizeAiCouncilVerdicts({
+          entryDirection: finalDecision,
+          visionPrimaryModel: primaryVisionLabel,
+          verdicts: councilVerdicts,
+        })
+      : undefined;
 
   const freshness: 'live' | 'cached' | 'unavailable' =
     goldData.price === null ? 'unavailable' : goldData.isCached ? 'cached' : 'live';
@@ -879,15 +1081,25 @@ Execution Checklist:
       decisionReason: overrideNotice
         ? `${overrideNotice}\n\n${String(expl.decisionReason || '')}`
         : String(expl.decisionReason || ''),
-      supportingConfirmations: gptSecondOpinionNote
-        ? `${String(expl.supportingConfirmations || '')}${expl.supportingConfirmations ? '\n\n' : ''}${gptSecondOpinionNote}`
-        : String(expl.supportingConfirmations || ''),
+      supportingConfirmations: [
+        String(expl.supportingConfirmations || '').trim(),
+        moondreamScoutNote
+          ? `${
+              language === 'fa' ? 'بررسی بصری Moondream 3.1 (5M):' : 'Moondream 3.1 Visual Check (5M):'
+            } ${moondreamScoutNote}`
+          : '',
+        gptSecondOpinionNote.trim(),
+      ]
+        .filter(Boolean)
+        .join('\n\n'),
       timeframeAlignment: String(expl.timeframeAlignment || ''),
       invalidationConditions: String(expl.invalidationConditions || ''),
       priceProximityCheck: String(expl.priceProximityCheck || ''),
     },
     apifyContextUsed: Boolean(apifyState.lastRunItemsCount > 0),
     validationOverrides,
+    visionProvider: primaryVisionLabel,
+    ...(aiCouncil ? { aiCouncil } : {}),
   };
 
   runtimeStore.addAnalysisLog({

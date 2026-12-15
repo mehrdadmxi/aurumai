@@ -5,6 +5,38 @@ export function formatReportAsText(report: AnalysisReport): string {
   const scoreVal = (v: number | null) => (v === null ? 'N/A' : `${v}/10`);
   const numVal = (v: number | null) => (v === null ? 'N/A' : v.toFixed(2));
 
+  const councilLinesFa =
+    report.aiCouncil && report.aiCouncil.verdicts.length > 0
+      ? [
+          ``,
+          `--- شورای همفکری تخصصی نقطه ورود ---`,
+          `${report.aiCouncil.headlineFa} (${report.aiCouncil.consensusPercent}%)`,
+          report.aiCouncil.synthesisNoteFa,
+          ...report.aiCouncil.verdicts.map(
+            (v) =>
+              `• ${v.displayName} [${v.stance} · ${v.confidence}%]: ${v.summary}${
+                v.keyRisk ? ` (ریسک: ${v.keyRisk})` : ''
+              }`
+          ),
+        ]
+      : [];
+
+  const councilLinesEn =
+    report.aiCouncil && report.aiCouncil.verdicts.length > 0
+      ? [
+          ``,
+          `--- MULTI-AI ENTRY-POINT COUNCIL ---`,
+          `${report.aiCouncil.headlineEn} (${report.aiCouncil.consensusPercent}%)`,
+          report.aiCouncil.synthesisNoteEn,
+          ...report.aiCouncil.verdicts.map(
+            (v) =>
+              `• ${v.displayName} [${v.stance} · ${v.confidence}%]: ${v.summary}${
+                v.keyRisk ? ` (Risk: ${v.keyRisk})` : ''
+              }`
+          ),
+        ]
+      : [];
+
   if (isFa) {
     return [
       `=== گزارش تحلیل Aurum AI (XAUUSD) ===`,
@@ -33,6 +65,7 @@ export function formatReportAsText(report: AnalysisReport): string {
       `--- جمع‌بندی و مدیریت ریسک ---`,
       report.detailedExplanation.decisionReason,
       report.detailedExplanation.priceProximityCheck,
+      ...councilLinesFa,
     ].join('\n');
   }
 
@@ -61,5 +94,6 @@ export function formatReportAsText(report: AnalysisReport): string {
     `--- EXPLANATION & RISK MANAGEMENT ---`,
     report.detailedExplanation.decisionReason,
     report.detailedExplanation.priceProximityCheck,
+    ...councilLinesEn,
   ].join('\n');
 }
