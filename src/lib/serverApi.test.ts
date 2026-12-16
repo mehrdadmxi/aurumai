@@ -1157,7 +1157,259 @@ test('Express server /api/news?lang=fa falls back to Cloudflare Llama 3.1 8B Ult
   }
 });
 
+test('Express server /api/admin/apis/check requires auth, verifies live endpoints without leaking secrets, and /api/analyze/gpt-status includes Gemini readiness', async () => {
+  const prevUser = process.env.ADMIN_USERNAME;
+  const prevPass = process.env.ADMIN_PASSWORD;
+  const prevSecret = process.env.ADMIN_SECRET;
+  const prevCfAcct = process.env.CLOUDFLARE_ACCOUNT_ID;
+  const prevCfTok = process.env.CLOUDFLARE_API_TOKEN;
+  const prevGemKey = process.env.GEMINI_API_KEY;
+  const prevGemKeys = process.env.GEMINI_API_KEYS;
+  const originalFetch = globalThis.fetch;
 
+  process.env.ADMIN_USERNAME = 'diag-admin';
+  process.env.ADMIN_PASSWORD = 'DiagPassword123!';
+  process.env.ADMIN_SECRET = 'diag-secret-xyz';
+  process.env.CLOUDFLARE_ACCOUNT_ID = 'cf-acct-diag';
+  process.env.CLOUDFLARE_API_TOKEN = 'cf-token-diag';
+  delete process.env.GEMINI_API_KEY;
+  delete process.env.GEMINI_API_KEYS;
 
+  const recentRfc = new Date(Date.now() - 10 * 60_000).toUTCString();
 
+  try {
+    await withServer(async (baseUrl) => {
+      const unauthCheck = await fetch(`${baseUrl}/api/admin/apis/check`, { method: 'POST' });
+      assert.equal(unauthCheck.status, 401);
+
+      const loginRes = await fetch(`${baseUrl}/api/admin/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ username: 'diag-admin', password: 'DiagPassword123!' }),
+      });
+      assert.equal(loginRes.status, 200);
+      const { token } = (await loginRes.json()) as { token: string };
+
+      globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+        const target =
+          typeof input === 'string'
+            ? input
+            : input instanceof URL
+              ? input.toString()
+              : input.url;
+        if (target.startsWith('http://127.0.0.1:')) {
+          return originalFetch(input, init);
+        }
+        if (target.startsWith('https://xaus.com/api/v1/spot')) {
+          return new Response(JSON.stringify({ spot_usd_oz: 2660.5, stale: false }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        if (target.startsWith('https://scanner.tradingview.com/')) {
+          return new Response(
+            JSON.stringify({ data: [{ s: 'OANDA:XAUUSD', d: [2660.5, 2650, 2670, 2645, 0.3, 8] }] }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
+        if (target.startsWith('https://news.google.com/rss/search')) {
+          return new Response(
+            `<?xml version="1.0"?><rss version="2.0"><channel><item><title>Gold rises on soft USD - Reuters</title><link>https://news.google.com/rss/articles/diag1</link><pubDate>${recentRfc}</pubDate><source>Reuters</source></item></channel></rss>`,
+            { status: 200, headers: { 'Content-Type': 'application/xml' } }
+          );
+        }
+        if (target.includes('/ai/v1/chat/completions')) {
+          return new Response(
+            JSON.stringify({ choices: [{ message: { content: 'OK' } }] }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
+        return new Response('Unavailable', { status: 503 });
+      }) as typeof fetch;
+
+      const checkRes = await originalFetch(`${baseUrl}/api/admin/apis/check`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      assert.equal(checkRes.status, 200);
+      const rawText = await checkRes.text();
+      assert.ok(!rawText.includes('cf-token-diag'), 'Response must never leak raw CF token');
+
+      const diag = JSON.parse(rawText) as {
+        anyAiReady: boolean;
+        results: Array<{ name: string; ok: boolean; detail: string }>;
+        apis: Array<{ name: string; status: string }>;
+      };
+      assert.equal(diag.anyAiReady, true);
+      const cfProbe = diag.results.find((r) => r.name === 'CloudflareAI');
+      assert.equal(cfProbe?.ok, true);
+      const goldProbe = diag.results.find((r) => r.name === 'GoldAPI');
+      assert.equal(goldProbe?.ok, true);
+
+      const statusRes = await originalFetch(`${baseUrl}/api/analyze/gpt-status`);
+      assert.equal(statusRes.status, 200);
+      const statusJson = (await statusRes.json()) as {
+        geminiConfigured?: boolean;
+        geminiHealthyKeys?: number;
+        geminiTotalKeys?: number;
+      };
+      assert.equal(statusJson.geminiConfigured, false);
+      assert.equal(statusJson.geminiHealthyKeys, 0);
+      assert.equal(statusJson.geminiTotalKeys, 0);
+    });
+  } finally {
+    globalThis.fetch = originalFetch;
+    if (prevUser === undefined) delete process.env.ADMIN_USERNAME;
+    else process.env.ADMIN_USERNAME = prevUser;
+    if (prevPass === undefined) delete process.env.ADMIN_PASSWORD;
+    else process.env.ADMIN_PASSWORD = prevPass;
+    if (prevSecret === undefined) delete process.env.ADMIN_SECRET;
+    else process.env.ADMIN_SECRET = prevSecret;
+    if (prevCfAcct === undefined) delete process.env.CLOUDFLARE_ACCOUNT_ID;
+    else process.env.CLOUDFLARE_ACCOUNT_ID = prevCfAcct;
+    if (prevCfTok === undefined) delete process.env.CLOUDFLARE_API_TOKEN;
+    else process.env.CLOUDFLARE_API_TOKEN = prevCfTok;
+    if (prevGemKey === undefined) delete process.env.GEMINI_API_KEY;
+    else process.env.GEMINI_API_KEY = prevGemKey;
+    if (prevGemKeys === undefined) delete process.env.GEMINI_API_KEYS;
+    else process.env.GEMINI_API_KEYS = prevGemKeys;
+  }
+});
+
+test('Cloudflare Moondream 3.1 sends native { task: "query", image, question } schema via /ai/run endpoint', async () => {
+  const prevAcct = process.env.CLOUDFLARE_ACCOUNT_ID;
+  const prevTok = process.env.CLOUDFLARE_API_TOKEN;
+  const originalFetch = globalThis.fetch;
+  process.env.CLOUDFLARE_ACCOUNT_ID = 'cf-md-acct';
+  process.env.CLOUDFLARE_API_TOKEN = 'cf-md-token';
+
+  const captured: { url: string; payload: Record<string, unknown> | null } = {
+    url: '',
+    payload: null,
+  };
+
+  globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    const target =
+      typeof input === 'string'
+        ? input
+        : input instanceof URL
+          ? input.toString()
+          : input.url;
+    captured.url = target;
+    captured.payload = JSON.parse(String(init?.body || '{}')) as Record<string, unknown>;
+    return new Response(
+      JSON.stringify({ result: { answer: 'Price sits near 2651 with bullish engulfing candle.' } }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } }
+    );
+  }) as typeof fetch;
+
+  try {
+    const { scoutChartWithMoondream } = await import('../../server/cloudflareAiService.ts');
+    const note = await scoutChartWithMoondream({
+      chart5mDataUrl: 'data:image/png;base64,AAAA',
+    });
+    assert.match(captured.url, /\/ai\/run\/@cf\/moondream\/moondream3\.1-9B-A2B$/);
+    assert.equal(captured.payload?.task, 'query');
+    assert.equal(captured.payload?.image, 'data:image/png;base64,AAAA');
+    assert.equal(typeof captured.payload?.question, 'string');
+    assert.match(note, /2651/);
+  } finally {
+    globalThis.fetch = originalFetch;
+    if (prevAcct === undefined) delete process.env.CLOUDFLARE_ACCOUNT_ID;
+    else process.env.CLOUDFLARE_ACCOUNT_ID = prevAcct;
+    if (prevTok === undefined) delete process.env.CLOUDFLARE_API_TOKEN;
+    else process.env.CLOUDFLARE_API_TOKEN = prevTok;
+  }
+});
+
+test('OpenAI-compatible providers sanitize "GPT" placeholder model and auto-discover granted aliases on 403 model_not_granted', async () => {
+  const prevModel = process.env.OPENAI_MODEL;
+  const prevGensparkModel = process.env.GENSPARK_MODEL;
+  const prevXpl = process.env.EXPERIENTIALLABS_API_KEY;
+  const originalFetch = globalThis.fetch;
+
+  process.env.OPENAI_MODEL = 'GPT';
+  process.env.GENSPARK_MODEL = 'https://www.genspark.ai/api/v1';
+  process.env.EXPERIENTIALLABS_API_KEY = 'xpl_test_discovery_key';
+
+  const { clearGptCooldownsForTests, getGensparkModelName, getGptModelName, reviewAnalysisWithGpt } =
+    await import('../../server/openaiService.ts');
+  clearGptCooldownsForTests();
+  assert.equal(getGptModelName(), 'gpt-4o-mini');
+  assert.equal(getGensparkModelName(), 'gpt-4o');
+
+  const seenModels: string[] = [];
+  globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+    if (url.endsWith('/models')) {
+      return new Response(
+        JSON.stringify({
+          data: [{ id: 'xpl-fast-chat' }, { id: 'gpt-4.1-mini' }],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    if (url.endsWith('/chat/completions')) {
+      const body = JSON.parse(String(init?.body || '{}')) as { model?: string };
+      seenModels.push(String(body.model || ''));
+      if (body.model === 'gpt-4o') {
+        return new Response(
+          JSON.stringify({
+            error: {
+              message: 'The requested model alias is not granted to this identity.',
+              code: 'model_not_granted',
+            },
+          }),
+          { status: 403, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      if (body.model === 'gpt-4.1-mini') {
+        return new Response(
+          JSON.stringify({
+            choices: [
+              {
+                message: {
+                  content: JSON.stringify({
+                    alignmentConfirmed: true,
+                    verificationNote: 'Auto-discovered granted alias succeeded.',
+                    riskAdvisory: 'Maintain 1:2 RR.',
+                  }),
+                },
+              },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+    }
+    return new Response('{}', { status: 404 });
+  }) as typeof fetch;
+
+  try {
+    const result = await reviewAnalysisWithGpt({
+      language: 'en',
+      decision: 'BUY',
+      marketDirection: 'Bullish',
+      entryPrice: 3620,
+      stopLoss: 3610,
+      takeProfit1: 3640,
+      rrRatio: 2,
+      goldReferencePrice: 3620,
+      newsSummary: 'Quiet',
+      timeframeSummary: 'Bullish 1H/15M/5M',
+    });
+    assert.deepEqual(seenModels, ['gpt-4o', 'gpt-4.1-mini']);
+    assert.equal(result.alignmentConfirmed, true);
+    assert.match(result.verificationNote, /Auto-discovered/);
+  } finally {
+    globalThis.fetch = originalFetch;
+    clearGptCooldownsForTests();
+    if (prevModel === undefined) delete process.env.OPENAI_MODEL;
+    else process.env.OPENAI_MODEL = prevModel;
+    if (prevGensparkModel === undefined) delete process.env.GENSPARK_MODEL;
+    else process.env.GENSPARK_MODEL = prevGensparkModel;
+    if (prevXpl === undefined) delete process.env.EXPERIENTIALLABS_API_KEY;
+    else process.env.EXPERIENTIALLABS_API_KEY = prevXpl;
+  }
+});
 

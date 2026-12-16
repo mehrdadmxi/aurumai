@@ -184,17 +184,55 @@ export function getGptApiKeys(): string[] {
   return combined;
 }
 
+const INVALID_MODEL_PLACEHOLDERS = new Set([
+  'GPT',
+  'OPENAI',
+  'CHATGPT',
+  'OPENAI_MODEL',
+  'MY_OPENAI_MODEL',
+  'YOUR_OPENAI_MODEL',
+  'GENSPARK',
+  'GENSPARK_MODEL',
+  'MY_GENSPARK_MODEL',
+  'EXPERIENTIALLABS',
+  'EXPERIENTIALLABS_MODEL',
+  'EXPLABS',
+  'EXPLABS_MODEL',
+  'XPL',
+  'DEFAULT',
+  'AUTO',
+  'NONE',
+  'REPLACE_ME',
+]);
+
+function normalizeConfiguredModelName(raw: string | undefined, fallback: string): string {
+  const trimmed = (raw || '').trim();
+  if (
+    !trimmed ||
+    INVALID_MODEL_PLACEHOLDERS.has(trimmed.toUpperCase()) ||
+    /^https?:\/\//i.test(trimmed)
+  ) {
+    return fallback;
+  }
+  return trimmed;
+}
+
+const discoveredModelCache = new Map<
+  string,
+  { selectedModel: string; availableModels: string[]; expiresAt: number }
+>();
+
 export function getGptModelName(): string {
-  return (getEnvVar('OPENAI_MODEL') || '').trim() || DEFAULT_OPENAI_MODEL;
+  return normalizeConfiguredModelName(getEnvVar('OPENAI_MODEL'), DEFAULT_OPENAI_MODEL);
 }
 
 export function getGensparkModelName(): string {
-  return (getEnvVar('GENSPARK_MODEL') || '').trim() || DEFAULT_GENSPARK_MODEL;
+  return normalizeConfiguredModelName(getEnvVar('GENSPARK_MODEL'), DEFAULT_GENSPARK_MODEL);
 }
 
 export function getExperientialLabsModelName(): string {
-  return (
-    (getEnvVar('EXPERIENTIALLABS_MODEL') || getEnvVar('EXPLABS_MODEL') || '').trim() ||
+  return normalizeConfiguredModelName(
+    getEnvVar('EXPERIENTIALLABS_MODEL') || getEnvVar('EXPLABS_MODEL'),
     DEFAULT_EXPERIENTIALLABS_MODEL
   );
 }
@@ -207,6 +245,7 @@ export function getModelNameForProvider(provider: BackupAiProvider): string {
 
 export function clearGptCooldownsForTests(): void {
   gptKeyCooldowns.clear();
+  discoveredModelCache.clear();
 }
 
 function summarizeKeyPool(
@@ -384,6 +423,89 @@ function buildFallbackCandidates(): {
   };
 }
 
+const MODEL_PREFERENCE_ORDER = [
+  'gpt-4o',
+  'gpt-4o-mini',
+  'gpt-4.1',
+  'gpt-4.1-mini',
+  'gpt-5',
+  'gpt-5-mini',
+  'gemini-2.5-flash',
+  'gemini-2.5-pro',
+  'claude-3-7-sonnet',
+  'claude-3-5-sonnet',
+  'claude-sonnet-4',
+  'llama-3.3-70b',
+  'qwen',
+  'deepseek',
+];
+
+function selectBestChatModel(availableModels: string[], preferredModel: string): string | null {
+  if (availableModels.length === 0) return null;
+  const exactPreferred = availableModels.find(
+    (m) => m.toLowerCase() === preferredModel.toLowerCase()
+  );
+  if (exactPreferred) return exactPreferred;
+
+  const nonUtility = availableModels.filter(
+    (id) => !/(embed|whisper|tts|dall-e|moderation|transcribe|rerank|realtime|audio|image)/i.test(id)
+  );
+  const pool = nonUtility.length > 0 ? nonUtility : availableModels;
+
+  for (const pref of MODEL_PREFERENCE_ORDER) {
+    const exact = pool.find((id) => id.toLowerCase() === pref);
+    if (exact) return exact;
+  }
+  for (const pref of MODEL_PREFERENCE_ORDER) {
+    const partial = pool.find((id) => id.toLowerCase().includes(pref));
+    if (partial) return partial;
+  }
+  return pool[0];
+}
+
+export async function discoverAvailableModelAlias(params: {
+  baseUrl: string;
+  apiKey: string;
+  preferredModel: string;
+  timeoutMs?: number;
+}): Promise<{ selectedModel: string | null; availableModels: string[] }> {
+  const cacheKey = `${params.baseUrl}::${params.apiKey}`;
+  const cached = discoveredModelCache.get(cacheKey);
+  if (cached && Date.now() < cached.expiresAt) {
+    return { selectedModel: cached.selectedModel, availableModels: cached.availableModels };
+  }
+
+  try {
+    const res = await fetch(`${params.baseUrl}/models`, {
+      method: 'GET',
+      headers: { Authorization: `Bearer ${params.apiKey}` },
+      signal: AbortSignal.timeout(params.timeoutMs ?? 5_000),
+    });
+    if (!res.ok) {
+      return { selectedModel: null, availableModels: [] };
+    }
+    const payload = (await res.json().catch(() => ({}))) as {
+      data?: Array<{ id?: string }>;
+    };
+    const ids = Array.isArray(payload.data)
+      ? payload.data
+          .map((item) => (typeof item?.id === 'string' ? item.id.trim() : ''))
+          .filter(Boolean)
+      : [];
+    const selected = selectBestChatModel(ids, params.preferredModel);
+    if (selected) {
+      discoveredModelCache.set(cacheKey, {
+        selectedModel: selected,
+        availableModels: ids,
+        expiresAt: Date.now() + 10 * 60 * 1000,
+      });
+    }
+    return { selectedModel: selected, availableModels: ids };
+  } catch {
+    return { selectedModel: null, availableModels: [] };
+  }
+}
+
 async function requestChatCompletion(params: {
   endpoint: string;
   apiKey: string;
@@ -438,40 +560,84 @@ async function callGptChatJson<T>(params: {
   const timeoutMs = params.timeoutMs ?? 20_000;
   const temperature = params.temperature ?? 0.2;
   let lastError: unknown;
+  const providerErrors: string[] = [];
 
   for (const candidate of healthy) {
     let providerFailed = false;
     for (const baseUrl of candidate.baseUrls) {
       const endpoint = `${baseUrl}/chat/completions`;
+      const cachedDiscovery = discoveredModelCache.get(`${baseUrl}::${candidate.apiKey}`);
+      let activeModel =
+        cachedDiscovery && Date.now() < cachedDiscovery.expiresAt
+          ? cachedDiscovery.selectedModel
+          : candidate.model;
+      let useResponseFormat = true;
+      let retriedModelDiscovery = false;
+
       try {
         let res = await requestChatCompletion({
           endpoint,
           apiKey: candidate.apiKey,
-          model: candidate.model,
+          model: activeModel,
           messages: params.messages,
           temperature,
           maxTokens: params.maxTokens,
           timeoutMs,
-          useResponseFormat: true,
+          useResponseFormat,
         });
 
-        // Some custom OpenAI-compatible proxies/models reject response_format: { type: 'json_object' }
-        if (res.status === 400) {
-          const errPreview = await res.text().catch(() => '');
-          if (/response_format|json_object/i.test(errPreview)) {
+        // Recover gracefully from response_format incompatibility or ungranted model aliases
+        for (let recoveryPass = 0; recoveryPass < 2 && !res.ok; recoveryPass++) {
+          const errPreview = await res.clone().text().catch(() => '');
+          if (
+            (res.status === 400 || res.status === 422) &&
+            useResponseFormat &&
+            /response_format|json_object/i.test(errPreview)
+          ) {
+            useResponseFormat = false;
             res = await requestChatCompletion({
               endpoint,
               apiKey: candidate.apiKey,
-              model: candidate.model,
+              model: activeModel,
               messages: params.messages,
               temperature,
               maxTokens: params.maxTokens,
               timeoutMs,
-              useResponseFormat: false,
+              useResponseFormat,
             });
-          } else {
-            throw new Error(`${candidate.provider} API returned HTTP 400: ${errPreview.slice(0, 220)}`);
+            continue;
           }
+
+          if (
+            !retriedModelDiscovery &&
+            (res.status === 400 || res.status === 403 || res.status === 404) &&
+            /model_not_granted|model_not_found|invalid_model|does not exist|not granted|not supported|not allowed|unknown model|invalid model|available models/i.test(
+              errPreview
+            )
+          ) {
+            retriedModelDiscovery = true;
+            const discovery = await discoverAvailableModelAlias({
+              baseUrl,
+              apiKey: candidate.apiKey,
+              preferredModel: activeModel,
+              timeoutMs: Math.min(timeoutMs, 5_000),
+            });
+            if (discovery.selectedModel && discovery.selectedModel !== activeModel) {
+              activeModel = discovery.selectedModel;
+              res = await requestChatCompletion({
+                endpoint,
+                apiKey: candidate.apiKey,
+                model: activeModel,
+                messages: params.messages,
+                temperature,
+                maxTokens: params.maxTokens,
+                timeoutMs,
+                useResponseFormat,
+              });
+              continue;
+            }
+          }
+          break;
         }
 
         if (!res.ok) {
@@ -511,16 +677,27 @@ async function callGptChatJson<T>(params: {
         }
         gptKeyCooldowns.delete(candidate.apiKey);
         params.callbacks?.onProviderSuccess?.(candidate.provider);
-        return JSON.parse(stripJsonFences(content)) as T;
+        const jsonCandidate = stripJsonFences(content);
+        try {
+          return JSON.parse(jsonCandidate) as T;
+        } catch {
+          throw new Error(
+            `${candidate.provider} API returned non-JSON response: ${content.slice(0, 140)}`
+          );
+        }
       } catch (err) {
         lastError = err;
         const msg = err instanceof Error ? err.message : String(err);
+        providerErrors.push(msg);
         params.callbacks?.onProviderError?.(candidate.provider, msg);
         if (providerFailed) break;
       }
     }
   }
 
+  if (providerErrors.length > 1) {
+    throw new Error(providerErrors.join(' | '));
+  }
   throw lastError instanceof Error
     ? lastError
     : new Error(String(lastError || 'All configured backup AI API keys failed.'));

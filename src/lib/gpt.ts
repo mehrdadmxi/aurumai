@@ -8,6 +8,9 @@ export interface GptValidationStatus {
   cloudflareAiConfigured?: boolean;
   cloudflareAiMode?: 'binding' | 'rest' | 'none';
   cloudflareModelCount?: number;
+  geminiConfigured?: boolean;
+  geminiHealthyKeys?: number;
+  geminiTotalKeys?: number;
 }
 
 export interface GptValidationResponse {
@@ -58,6 +61,15 @@ export async function getGptValidationStatus(): Promise<GptValidationStatus> {
         : {}),
       ...(typeof payload.cloudflareModelCount === 'number'
         ? { cloudflareModelCount: payload.cloudflareModelCount }
+        : {}),
+      ...(typeof payload.geminiConfigured === 'boolean'
+        ? { geminiConfigured: payload.geminiConfigured }
+        : {}),
+      ...(typeof payload.geminiHealthyKeys === 'number'
+        ? { geminiHealthyKeys: payload.geminiHealthyKeys }
+        : {}),
+      ...(typeof payload.geminiTotalKeys === 'number'
+        ? { geminiTotalKeys: payload.geminiTotalKeys }
         : {}),
     };
   } catch {

@@ -20,7 +20,25 @@ export function getGeminiApiKeys(): string[] {
   return parseApiKeyPool(getEnvVar('GEMINI_API_KEY'), getEnvVar('GEMINI_API_KEYS'));
 }
 
-export function getGeminiPoolMaskedSummary(modelScope = 'gemini-3.1-flash-lite'): {
+export function clearGeminiCooldownsForTests(): void {
+  keyCooldowns.clear();
+  roundRobinCursor = 0;
+}
+
+export function markGeminiKeyAuthBlocked(apiKey: string, reason = 'auth'): void {
+  if (!apiKey) return;
+  keyCooldowns.set(cooldownSlot('*', apiKey), {
+    until: Date.now() + AUTH_COOLDOWN_MS,
+    reason,
+  });
+}
+
+export function isGeminiKeyAuthBlocked(apiKey: string, now = Date.now()): boolean {
+  const authBlocked = keyCooldowns.get(cooldownSlot('*', apiKey));
+  return Boolean(authBlocked && now < authBlocked.until);
+}
+
+export function getGeminiPoolMaskedSummary(modelScope = 'gemini-3.5-flash-lite'): {
   configured: boolean;
   totalKeys: number;
   healthyKeys: number;
@@ -44,12 +62,15 @@ export function getGeminiPoolMaskedSummary(modelScope = 'gemini-3.1-flash-lite')
     };
   }
 
-  const maskedPrimary = maskSecret(keys[0]);
+  const maskedPrimary = maskSecret(healthy[0] || keys[0]);
   return {
     configured: true,
     totalKeys: keys.length,
     healthyKeys: healthy.length,
-    maskedDisplay: keys.length > 1 ? `${keys.length} keys (${maskedPrimary})` : maskedPrimary,
+    maskedDisplay:
+      keys.length > 1
+        ? `${healthy.length}/${keys.length} healthy (${maskedPrimary})`
+        : maskedPrimary,
   };
 }
 
@@ -67,12 +88,13 @@ function getOrderedCandidateKeys(keys: string[], modelScope: string): string[] {
   }
 
   const healthy: string[] = [];
-  const cooling: Array<{ key: string; until: number }> = [];
+  const coolingTransientOrQuota: Array<{ key: string; until: number }> = [];
+  const authBlocked: Array<{ key: string; until: number }> = [];
 
   for (const key of rotated) {
     const authCd = keyCooldowns.get(cooldownSlot('*', key));
     if (authCd && now < authCd.until) {
-      cooling.push({ key, until: authCd.until });
+      authBlocked.push({ key, until: authCd.until });
       continue;
     }
     if (authCd) keyCooldowns.delete(cooldownSlot('*', key));
@@ -83,13 +105,18 @@ function getOrderedCandidateKeys(keys: string[], modelScope: string): string[] {
       if (cd) keyCooldowns.delete(slot);
       healthy.push(key);
     } else {
-      cooling.push({ key, until: cd.until });
+      coolingTransientOrQuota.push({ key, until: cd.until });
     }
   }
 
-  // Try healthy keys first; if all are cooling down, try the ones closest to recovery as last resort
-  cooling.sort((a, b) => a.until - b.until);
-  return [...healthy, ...cooling.map((c) => c.key)];
+  // Try healthy keys first; if none are healthy, try quota/transient-cooled keys closest to recovery.
+  // Only fall back to auth-blocked keys if every single key in the pool is auth-blocked.
+  coolingTransientOrQuota.sort((a, b) => a.until - b.until);
+  if (healthy.length > 0 || coolingTransientOrQuota.length > 0) {
+    return [...healthy, ...coolingTransientOrQuota.map((c) => c.key)];
+  }
+  authBlocked.sort((a, b) => a.until - b.until);
+  return authBlocked.map((c) => c.key);
 }
 
 export async function executeWithGeminiKeyPool<T>(
@@ -119,7 +146,8 @@ export async function executeWithGeminiKeyPool<T>(
   let lastError: unknown;
 
   for (let i = 0; i < ordered.length; i++) {
-    if (options?.maxTotalMs && i > 0 && Date.now() - startedAt >= options.maxTotalMs) {
+    const elapsed = Date.now() - startedAt;
+    if (options?.maxTotalMs && i > 0 && elapsed >= options.maxTotalMs) {
       break;
     }
 
@@ -135,7 +163,7 @@ export async function executeWithGeminiKeyPool<T>(
     });
 
     const remainingBudget =
-      options?.maxTotalMs ? Math.max(3000, options.maxTotalMs - (Date.now() - startedAt)) : undefined;
+      options?.maxTotalMs ? Math.max(2500, options.maxTotalMs - elapsed) : undefined;
     const effectiveTimeoutMs =
       options?.timeoutMs && remainingBudget
         ? Math.min(options.timeoutMs, remainingBudget)
@@ -166,10 +194,7 @@ export async function executeWithGeminiKeyPool<T>(
           reason: 'quota',
         });
       } else if (action === 'rotate_auth') {
-        keyCooldowns.set(cooldownSlot('*', apiKey), {
-          until: Date.now() + AUTH_COOLDOWN_MS,
-          reason: 'auth',
-        });
+        markGeminiKeyAuthBlocked(apiKey, 'auth');
       } else if (action === 'retry_transient') {
         keyCooldowns.set(cooldownSlot(modelScope, apiKey), {
           until: Date.now() + 2 * 60 * 1000,
@@ -179,8 +204,9 @@ export async function executeWithGeminiKeyPool<T>(
         if (options?.maxTransientAttempts && transientCount >= options.maxTransientAttempts) {
           break;
         }
-        if (i < ordered.length - 1) {
-          await new Promise((resolve) => setTimeout(resolve, 150));
+        const remainingAfterFail = options?.maxTotalMs ? options.maxTotalMs - (Date.now() - startedAt) : 5000;
+        if (i < ordered.length - 1 && remainingAfterFail > 2000) {
+          await new Promise((resolve) => setTimeout(resolve, 120));
         }
       }
     }

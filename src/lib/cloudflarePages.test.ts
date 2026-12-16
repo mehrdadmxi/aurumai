@@ -92,6 +92,11 @@ test('Cloudflare Pages /api/* function serves health, subscription, GPT status, 
     )
   );
   assert.equal(overviewRes.status, 200);
+
+  const unauthCheck = await onApiRequest(
+    createContext('https://aurum.pages.dev/api/admin/apis/check', { method: 'POST' }, adminEnv)
+  );
+  assert.equal(unauthCheck.status, 401);
 });
 
 test('Cloudflare Pages /__/* proxy rewrites auth scripts, retries transient 503s, and proxies Firestore streams safely', async () => {

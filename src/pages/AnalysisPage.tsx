@@ -522,15 +522,34 @@ export function AnalysisPage({ language, onAnalysisComplete }: AnalysisPageProps
             <BrainCircuit className="w-4 h-4 text-[#D4AF37]" />
             <h2 className="text-sm font-semibold text-[#F3E5AB]">{t.specialistsTitle}</h2>
           </div>
-          <span
-            className={`text-[11px] font-medium px-2.5 py-0.5 rounded-md border ${
-              gptStatus.cloudflareAiConfigured
-                ? 'border-emerald-500/35 bg-emerald-950/35 text-emerald-300'
-                : 'border-[#D4AF37]/25 bg-[#D4AF37]/10 text-[#F3E5AB]'
-            }`}
-          >
-            {gptStatus.cloudflareAiConfigured ? t.specialistsActiveBadge : t.specialistsStandbyBadge}
-          </span>
+          <div className="flex flex-wrap items-center gap-2">
+            {typeof gptStatus.geminiConfigured === 'boolean' && (
+              <span
+                className={`text-[11px] font-medium px-2.5 py-0.5 rounded-md border ${
+                  gptStatus.geminiConfigured && (gptStatus.geminiHealthyKeys ?? 0) > 0
+                    ? 'border-emerald-500/35 bg-emerald-950/35 text-emerald-300'
+                    : 'border-rose-500/35 bg-rose-950/35 text-rose-300'
+                }`}
+              >
+                {gptStatus.geminiConfigured && (gptStatus.geminiHealthyKeys ?? 0) > 0
+                  ? language === 'fa'
+                    ? `Gemini Vision فعال (${gptStatus.geminiHealthyKeys}/${gptStatus.geminiTotalKeys})`
+                    : `Gemini Vision Ready (${gptStatus.geminiHealthyKeys}/${gptStatus.geminiTotalKeys})`
+                  : language === 'fa'
+                    ? 'Gemini Vision غیرفعال / بدون کلید معتبر'
+                    : 'Gemini Vision Unavailable'}
+              </span>
+            )}
+            <span
+              className={`text-[11px] font-medium px-2.5 py-0.5 rounded-md border ${
+                gptStatus.cloudflareAiConfigured
+                  ? 'border-emerald-500/35 bg-emerald-950/35 text-emerald-300'
+                  : 'border-[#D4AF37]/25 bg-[#D4AF37]/10 text-[#F3E5AB]'
+              }`}
+            >
+              {gptStatus.cloudflareAiConfigured ? t.specialistsActiveBadge : t.specialistsStandbyBadge}
+            </span>
+          </div>
         </div>
 
         <p className="text-xs text-[#9A9891] leading-relaxed">{t.specialistsDesc}</p>

@@ -19,7 +19,7 @@ type ChatMessageContent =
   | string
   | Array<
       | { type: 'text'; text: string }
-      | { type: 'image_url'; image_url: { url: string; detail?: 'high' | 'low' | 'auto' } }
+      | { type: 'image_url'; image_url: { url: string } }
     >;
 
 interface CloudflareChatMessage {
@@ -80,41 +80,66 @@ export function getCloudflareAiMaskedSummary(): CloudflareAiSummary {
   };
 }
 
-function base64DataUrlToBytes(dataUrl: string): number[] {
-  const idx = dataUrl.indexOf(',');
-  const b64 = idx >= 0 ? dataUrl.slice(idx + 1) : dataUrl;
-  const binary = atob(b64);
-  const bytes = new Array<number>(binary.length);
-  for (let i = 0; i < binary.length; i++) {
-    bytes[i] = binary.charCodeAt(i);
-  }
-  return bytes;
-}
 
 export function extractTextFromCloudflareResponse(payload: unknown): string {
   if (typeof payload === 'string') return payload.trim();
   if (!payload || typeof payload !== 'object') return '';
 
+  const extractChoice = (choices?: Array<{ message?: { content?: unknown; reasoning_content?: unknown } }>) => {
+    const msg = Array.isArray(choices) ? choices[0]?.message : undefined;
+    if (typeof msg?.content === 'string' && msg.content.trim()) return msg.content.trim();
+    if (typeof msg?.reasoning_content === 'string' && msg.reasoning_content.trim()) {
+      return msg.reasoning_content.trim();
+    }
+    return '';
+  };
+
+  const extractResponsesOutput = (output: unknown): string => {
+    if (!Array.isArray(output)) return '';
+    for (let i = output.length - 1; i >= 0; i--) {
+      const entry = output[i] as {
+        type?: unknown;
+        content?: Array<{ type?: unknown; text?: unknown }> | string;
+        text?: unknown;
+      };
+      if (typeof entry?.text === 'string' && entry.text.trim()) return entry.text.trim();
+      if (typeof entry?.content === 'string' && entry.content.trim()) return entry.content.trim();
+      if (Array.isArray(entry?.content)) {
+        for (const part of entry.content) {
+          if (typeof part?.text === 'string' && part.text.trim()) {
+            return part.text.trim();
+          }
+        }
+      }
+    }
+    return '';
+  };
+
   const obj = payload as Record<string, unknown>;
-  const rootChoices = obj.choices as Array<{ message?: { content?: unknown } }> | undefined;
-  if (Array.isArray(rootChoices) && typeof rootChoices[0]?.message?.content === 'string') {
-    return rootChoices[0].message.content.trim();
-  }
-  if (typeof obj.response === 'string') return obj.response.trim();
-  if (typeof obj.output_text === 'string') return obj.output_text.trim();
-  if (typeof obj.description === 'string') return obj.description.trim();
-  if (typeof obj.answer === 'string') return obj.answer.trim();
+  const rootChoice = extractChoice(
+    obj.choices as Array<{ message?: { content?: unknown; reasoning_content?: unknown } }> | undefined
+  );
+  if (rootChoice) return rootChoice;
+  const rootOutput = extractResponsesOutput(obj.output);
+  if (rootOutput) return rootOutput;
+  if (typeof obj.response === 'string' && obj.response.trim()) return obj.response.trim();
+  if (typeof obj.output_text === 'string' && obj.output_text.trim()) return obj.output_text.trim();
+  if (typeof obj.description === 'string' && obj.description.trim()) return obj.description.trim();
+  if (typeof obj.answer === 'string' && obj.answer.trim()) return obj.answer.trim();
 
   const nested = obj.result;
   if (nested && typeof nested === 'object') {
     const inner = nested as Record<string, unknown>;
-    const innerChoices = inner.choices as Array<{ message?: { content?: unknown } }> | undefined;
-    if (Array.isArray(innerChoices) && typeof innerChoices[0]?.message?.content === 'string') {
-      return innerChoices[0].message.content.trim();
-    }
-    if (typeof inner.response === 'string') return inner.response.trim();
-    if (typeof inner.description === 'string') return inner.description.trim();
-    if (typeof inner.answer === 'string') return inner.answer.trim();
+    const innerChoice = extractChoice(
+      inner.choices as Array<{ message?: { content?: unknown; reasoning_content?: unknown } }> | undefined
+    );
+    if (innerChoice) return innerChoice;
+    const innerOutput = extractResponsesOutput(inner.output);
+    if (innerOutput) return innerOutput;
+    if (typeof inner.response === 'string' && inner.response.trim()) return inner.response.trim();
+    if (typeof inner.output_text === 'string' && inner.output_text.trim()) return inner.output_text.trim();
+    if (typeof inner.description === 'string' && inner.description.trim()) return inner.description.trim();
+    if (typeof inner.answer === 'string' && inner.answer.trim()) return inner.answer.trim();
   }
 
   return '';
@@ -158,26 +183,39 @@ async function runCloudflareModelText(params: {
       }
     };
 
-    try {
-      const raw = await runWithTimeout({
-        messages: params.messages,
-        temperature,
-        max_tokens: maxTokens,
-      });
-      const text = extractTextFromCloudflareResponse(raw);
-      if (text) return text;
-    } catch (err) {
-      if (params.moondreamImageDataUrl && params.moondreamPrompt) {
-        const rawFallback = await runWithTimeout({
-          prompt: params.moondreamPrompt,
-          image: base64DataUrlToBytes(params.moondreamImageDataUrl),
-          max_tokens: maxTokens,
+    if (params.moondreamImageDataUrl && params.moondreamPrompt) {
+      try {
+        const rawNative = await runWithTimeout({
+          task: 'query',
+          image: params.moondreamImageDataUrl,
+          question: params.moondreamPrompt,
         });
-        const text = extractTextFromCloudflareResponse(rawFallback);
+        const text = extractTextFromCloudflareResponse(rawNative);
         if (text) return text;
+      } catch {
+        // Fall back to standard chat/messages interface below
       }
-      throw err;
     }
+
+    if (params.modelId === '@cf/openai/gpt-oss-20b') {
+      try {
+        const rawResponses = await runWithTimeout({
+          input: params.messages,
+        });
+        const text = extractTextFromCloudflareResponse(rawResponses);
+        if (text) return text;
+      } catch {
+        // Fall back to standard messages schema below
+      }
+    }
+
+    const raw = await runWithTimeout({
+      messages: params.messages,
+      temperature,
+      max_tokens: maxTokens,
+    });
+    const text = extractTextFromCloudflareResponse(raw);
+    if (text) return text;
     throw new Error(`Cloudflare AI binding returned empty output for ${params.modelId}.`);
   }
 
@@ -193,6 +231,64 @@ async function runCloudflareModelText(params: {
   }
 
   const base = resolveRestBaseUrl(accountId);
+
+  // Try native Cloudflare Workers AI /run/{modelId} schema first for Moondream 3.1
+  if (params.moondreamImageDataUrl && params.moondreamPrompt) {
+    try {
+      const runEndpoint = `${base}/run/${params.modelId}`;
+      const nativeRes = await fetch(runEndpoint, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${apiToken}`,
+        },
+        body: JSON.stringify({
+          task: 'query',
+          image: params.moondreamImageDataUrl,
+          question: params.moondreamPrompt,
+        }),
+        signal: AbortSignal.timeout(Math.min(timeoutMs, 6_000)),
+      });
+      if (nativeRes.ok) {
+        const nativeJson = await nativeRes.json();
+        const text = extractTextFromCloudflareResponse(nativeJson);
+        if (text) return text;
+      }
+    } catch {
+      // Fall back to OpenAI-compatible endpoint below
+    }
+  }
+
+  // @cf/openai/gpt-oss-20b uses Responses API ({ input: ... }) on /v1/responses or /run
+  if (params.modelId === '@cf/openai/gpt-oss-20b') {
+    const responsesEndpoint = base.endsWith('/v1')
+      ? `${base}/responses`
+      : `${base}/v1/responses`;
+    try {
+      const respRes = await fetch(responsesEndpoint, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${apiToken}`,
+        },
+        body: JSON.stringify({
+          model: params.modelId,
+          input: params.messages,
+          reasoning: { effort: 'low' },
+        }),
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+      if (respRes.ok) {
+        const rawBody = await respRes.text().catch(() => '');
+        const parsed = JSON.parse(rawBody);
+        const text = extractTextFromCloudflareResponse(parsed);
+        if (text) return text;
+      }
+    } catch {
+      // Fall back to /v1/chat/completions or /run below
+    }
+  }
+
   const compatEndpoint = base.endsWith('/v1')
     ? `${base}/chat/completions`
     : `${base}/v1/chat/completions`;
@@ -213,38 +309,83 @@ async function runCloudflareModelText(params: {
   });
 
   if (res.ok) {
-    const json = await res.json();
-    const text = extractTextFromCloudflareResponse(json);
-    if (text) return text;
-  }
-
-  // Fallback to native /ai/run/{modelId} for models like Moondream or custom schemas
-  if (params.moondreamImageDataUrl && params.moondreamPrompt) {
-    const runEndpoint = `${base}/run/${params.modelId}`;
-    const nativeRes = await fetch(runEndpoint, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${apiToken}`,
-      },
-      body: JSON.stringify({
-        prompt: params.moondreamPrompt,
-        image: base64DataUrlToBytes(params.moondreamImageDataUrl),
-        max_tokens: maxTokens,
-      }),
-      signal: AbortSignal.timeout(timeoutMs),
-    });
-    if (nativeRes.ok) {
-      const nativeJson = await nativeRes.json();
-      const text = extractTextFromCloudflareResponse(nativeJson);
+    const rawBody = await res.text().catch(() => '');
+    try {
+      const json = JSON.parse(rawBody);
+      const text = extractTextFromCloudflareResponse(json);
       if (text) return text;
+    } catch {
+      if (rawBody.trim()) return rawBody.trim();
     }
+    throw new Error(`Cloudflare AI (${params.modelId}) returned empty response body.`);
   }
 
   const errPreview = await res.text().catch(() => '');
+
+  // If /v1/chat/completions rejects schema/model (400/404/422), try native /run/{modelId}
+  if (!base.endsWith('/v1') && (res.status === 400 || res.status === 404 || res.status === 422)) {
+    try {
+      const runEndpoint = `${base}/run/${params.modelId}`;
+      const runPayload =
+        params.modelId === '@cf/openai/gpt-oss-20b'
+          ? { input: params.messages }
+          : { messages: params.messages, temperature, max_tokens: maxTokens };
+      const runRes = await fetch(runEndpoint, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${apiToken}`,
+        },
+        body: JSON.stringify(runPayload),
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+      if (runRes.ok) {
+        const runJson = await runRes.json();
+        const text = extractTextFromCloudflareResponse(runJson);
+        if (text) return text;
+      }
+    } catch {
+      // Preserve primary compat error below
+    }
+  }
+
   throw new Error(
     `Cloudflare AI (${params.modelId}) returned HTTP ${res.status}: ${errPreview.slice(0, 220)}`
   );
+}
+
+export async function probeCloudflareAi(): Promise<{ ok: boolean; latencyMs: number; message: string }> {
+  const startedAt = Date.now();
+  if (!hasCloudflareAiAccess()) {
+    return {
+      ok: false,
+      latencyMs: Date.now() - startedAt,
+      message: 'Cloudflare AI binding / CLOUDFLARE_API_TOKEN is not configured.',
+    };
+  }
+  try {
+    const modelId = '@cf/meta/llama-3.1-8b-instruct-fast';
+    const text = await runCloudflareModelText({
+      modelId,
+      messages: [{ role: 'user', content: 'Reply OK' }],
+      temperature: 0,
+      maxTokens: 12,
+      timeoutMs: 7_000,
+    });
+    return {
+      ok: Boolean(text.trim()),
+      latencyMs: Date.now() - startedAt,
+      message: text.trim()
+        ? `Workers AI connected (${modelId})`
+        : 'Cloudflare Workers AI returned empty response.',
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      latencyMs: Date.now() - startedAt,
+      message: err instanceof Error ? err.message : 'Cloudflare Workers AI probe failed.',
+    };
+  }
 }
 
 export async function scoutChartWithMoondream(params: {
@@ -261,13 +402,13 @@ export async function scoutChartWithMoondream(params: {
           role: 'user',
           content: [
             { type: 'text', text: prompt },
-            { type: 'image_url', image_url: { url: params.chart5mDataUrl, detail: 'high' } },
+            { type: 'image_url', image_url: { url: params.chart5mDataUrl } },
           ],
         },
       ],
       temperature: 0.1,
       maxTokens: 180,
-      timeoutMs: 6_500,
+      timeoutMs: 7_500,
       moondreamImageDataUrl: params.chart5mDataUrl,
       moondreamPrompt: prompt,
     });
@@ -293,7 +434,7 @@ export async function analyzeChartsWithCloudflareVision(params: {
     contentParts.push({ type: 'text', text: `Chart (${chart.timeframe}):` });
     contentParts.push({
       type: 'image_url',
-      image_url: { url: chart.dataUrl, detail: 'high' },
+      image_url: { url: chart.dataUrl },
     });
   }
   contentParts.push({
@@ -327,7 +468,7 @@ Return ONLY a single valid JSON object (no markdown fences) matching:
         ],
         temperature: 0.15,
         maxTokens: 2400,
-        timeoutMs: 24_000,
+        timeoutMs: 15_000,
       });
       const parsedRaw = extractJsonObjectFromModelText(rawText);
       const moondreamScoutNote = await moondreamPromise;
@@ -368,6 +509,7 @@ export async function runCloudflareEntryCouncil(params: {
   analysis15M: string;
   analysis5M: string;
   newsSummary: string;
+  onModelError?: (modelId: string, error: string) => void;
 }): Promise<AiCouncilMemberVerdict[]> {
   if (!hasCloudflareAiAccess()) {
     return [];
@@ -420,7 +562,7 @@ Return ONLY valid JSON: {"stance":"APPROVE"|"CAUTION"|"REJECT","confidence":0-10
             userContent.push({ type: 'text', text: `${ch.timeframe} Chart:` });
             userContent.push({
               type: 'image_url',
-              image_url: { url: ch.dataUrl, detail: 'high' },
+              image_url: { url: ch.dataUrl },
             });
           }
           userContent.push({
@@ -439,8 +581,8 @@ Return ONLY valid JSON: {"stance":"APPROVE"|"CAUTION"|"REJECT","confidence":0-10
               { role: 'user', content: userContent },
             ],
             temperature: 0.15,
-            maxTokens: 320,
-            timeoutMs: 9_000,
+            maxTokens: 600,
+            timeoutMs: 9_500,
           });
           const parsed = extractJsonObjectFromModelText(raw);
           return {
@@ -457,7 +599,11 @@ Return ONLY valid JSON: {"stance":"APPROVE"|"CAUTION"|"REJECT","confidence":0-10
             keyRisk: String(parsed.keyRisk || '').trim(),
             latencyMs: Date.now() - start,
           };
-        } catch {
+        } catch (err) {
+          params.onModelError?.(
+            spec.modelId,
+            err instanceof Error ? err.message : 'Vision council check failed.'
+          );
           return null;
         }
       })()
@@ -485,7 +631,7 @@ Return ONLY valid JSON: {"stance":"APPROVE"|"CAUTION"|"REJECT","confidence":0-10
                 role: 'user',
                 content: [
                   { type: 'text', text: prompt },
-                  { type: 'image_url', image_url: { url: chart5M.dataUrl, detail: 'high' } },
+                  { type: 'image_url', image_url: { url: chart5M.dataUrl } },
                 ],
               },
             ],
@@ -532,7 +678,11 @@ Return ONLY valid JSON: {"stance":"APPROVE"|"CAUTION"|"REJECT","confidence":0-10
             keyRisk,
             latencyMs: Date.now() - start,
           };
-        } catch {
+        } catch (err) {
+          params.onModelError?.(
+            moondreamSpec.modelId,
+            err instanceof Error ? err.message : 'Moondream scout check failed.'
+          );
           return null;
         }
       })()
@@ -558,8 +708,8 @@ Return ONLY valid JSON: {"stance":"APPROVE"|"CAUTION"|"REJECT","confidence":0-10
               },
             ],
             temperature: 0.15,
-            maxTokens: 320,
-            timeoutMs: 8_500,
+            maxTokens: 700,
+            timeoutMs: 9_500,
           });
           const parsed = extractJsonObjectFromModelText(raw);
           const summary = String(parsed.summary || '').trim();
@@ -578,7 +728,11 @@ Return ONLY valid JSON: {"stance":"APPROVE"|"CAUTION"|"REJECT","confidence":0-10
             keyRisk: String(parsed.keyRisk || '').trim(),
             latencyMs: Date.now() - start,
           };
-        } catch {
+        } catch (err) {
+          params.onModelError?.(
+            spec.modelId,
+            err instanceof Error ? err.message : 'Technical council check failed.'
+          );
           return null;
         }
       })()

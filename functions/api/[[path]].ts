@@ -8,9 +8,11 @@ import {
 import { filterXauusdTradingViewUrls } from '../../src/lib/tradingRules.ts';
 import type { AdminOverviewPayload, Language } from '../../src/types.ts';
 import { getApifyStatus, runApifySupplementarySync } from '../../server/apifyService.ts';
+import { runLiveApiDiagnostics } from '../../server/apiDiagnostics.ts';
 import { runtimeStore } from '../../server/config.ts';
 import { getEnvVar, syncRuntimeEnv } from '../../server/env.ts';
 import { runMultiTimeframeAnalysis, type UploadedChartInput } from '../../server/geminiAnalysis.ts';
+import { getGeminiPoolMaskedSummary } from '../../server/geminiPool.ts';
 import { fetchGoldReferencePrice, getSessionGoldTicks } from '../../server/goldApi.ts';
 import { fetchMacroGoldNews } from '../../server/newsService.ts';
 import {
@@ -315,12 +317,16 @@ export async function handleApiRequest(context: PagesContext): Promise<Response>
     if (method === 'GET' && path === '/api/analyze/gpt-status') {
       const summary = getGptPoolMaskedSummary();
       const cfSummary = getCloudflareAiMaskedSummary();
+      const geminiSummary = getGeminiPoolMaskedSummary();
       return jsonResponse({
         configured: summary.configured,
         model: summary.model,
         cloudflareAiConfigured: cfSummary.configured,
         cloudflareAiMode: cfSummary.mode,
         cloudflareModelCount: cfSummary.modelCount,
+        geminiConfigured: geminiSummary.configured,
+        geminiHealthyKeys: geminiSummary.healthyKeys,
+        geminiTotalKeys: geminiSummary.totalKeys,
       });
     }
 
@@ -505,6 +511,16 @@ export async function handleApiRequest(context: PagesContext): Promise<Response>
 
       const status = await runApifySupplementarySync();
       return jsonResponse(status);
+    }
+
+    if (method === 'POST' && path === '/api/admin/apis/check') {
+      const authError = await requireAdminAuth(request, env);
+      if (authError) return authError;
+      const limited = checkRateLimit(request, path, 10, 60_000);
+      if (limited) return limited;
+
+      const report = await runLiveApiDiagnostics();
+      return jsonResponse(report);
     }
 
     if (method === 'POST' && path === '/api/admin/apify/urls') {

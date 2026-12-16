@@ -16,8 +16,10 @@ import { retryWithBackoff, TransientHttpStatusError } from './src/lib/retry.ts';
 import { filterXauusdTradingViewUrls } from './src/lib/tradingRules.ts';
 import type { AdminOverviewPayload, Language } from './src/types.ts';
 import { getApifyStatus, runApifySupplementarySync } from './server/apifyService.ts';
+import { runLiveApiDiagnostics } from './server/apiDiagnostics.ts';
 import { runtimeStore } from './server/config.ts';
 import { runMultiTimeframeAnalysis, type UploadedChartInput } from './server/geminiAnalysis.ts';
+import { getGeminiPoolMaskedSummary } from './server/geminiPool.ts';
 import { fetchGoldReferencePrice, getSessionGoldTicks } from './server/goldApi.ts';
 import { fetchMacroGoldNews } from './server/newsService.ts';
 import {
@@ -637,16 +639,20 @@ export async function createExpressApp(options?: { mountVite?: boolean }) {
     }
   });
 
-  // Safe GPT & Cloudflare Specialist AI Status Endpoint (no API keys exposed)
+  // Safe GPT, Gemini & Cloudflare Specialist AI Status Endpoint (no API keys exposed)
   app.get('/api/analyze/gpt-status', (_req, res) => {
     const summary = getGptPoolMaskedSummary();
     const cfSummary = getCloudflareAiMaskedSummary();
+    const geminiSummary = getGeminiPoolMaskedSummary();
     res.json({
       configured: summary.configured,
       model: summary.model,
       cloudflareAiConfigured: cfSummary.configured,
       cloudflareAiMode: cfSummary.mode,
       cloudflareModelCount: cfSummary.modelCount,
+      geminiConfigured: geminiSummary.configured,
+      geminiHealthyKeys: geminiSummary.healthyKeys,
+      geminiTotalKeys: geminiSummary.totalKeys,
     });
   });
 
@@ -802,6 +808,11 @@ export async function createExpressApp(options?: { mountVite?: boolean }) {
   app.post('/api/admin/apify/sync', adminGuard, async (_req, res) => {
     const status = await runApifySupplementarySync();
     res.json(status);
+  });
+
+  app.post('/api/admin/apis/check', adminGuard, throttleMiddleware(10, 60_000), async (_req, res) => {
+    const report = await runLiveApiDiagnostics();
+    res.json(report);
   });
 
   app.post('/api/admin/apify/urls', adminGuard, (req, res) => {

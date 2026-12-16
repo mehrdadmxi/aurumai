@@ -17,7 +17,6 @@ import {
 } from '../src/lib/aiCouncil.ts';
 import {
   calculateOverallTechnicalScore,
-  classifyGeminiRetryAction,
   evaluateSignalValidity,
   formatGeminiErrorMessage,
   isExplicitNonGoldSymbol,
@@ -545,27 +544,69 @@ Execution Checklist:
         }
       );
 
+    const GEMINI_VISION_CASCADE: Array<{
+      model: string;
+      thinkingLevel: ThinkingLevel;
+      timeoutMs: number;
+      maxTotalMs: number;
+      maxTransientAttempts: number;
+    }> = [
+      {
+        model: 'gemini-3.1-flash-lite',
+        thinkingLevel: ThinkingLevel.MINIMAL,
+        timeoutMs: 12_000,
+        maxTotalMs: 24_000,
+        maxTransientAttempts: 4,
+      },
+      {
+        model: 'gemini-3.5-flash-lite',
+        thinkingLevel: ThinkingLevel.MINIMAL,
+        timeoutMs: 12_000,
+        maxTotalMs: 24_000,
+        maxTransientAttempts: 4,
+      },
+      {
+        model: 'gemini-4-hydrogen',
+        thinkingLevel: ThinkingLevel.LOW,
+        timeoutMs: 14_000,
+        maxTotalMs: 20_000,
+        maxTransientAttempts: 2,
+      },
+    ];
+
     let geminiFailure: unknown = null;
     let parsedFromGemini: Record<string, unknown> | null = null;
 
     if (hasGemini) {
       try {
-        let response;
-        let usedGemModel = 'gemini-3.1-flash-lite';
-        try {
-          response = await runWithModel('gemini-3.1-flash-lite', ThinkingLevel.MEDIUM, 22_000, {
-            maxTotalMs: 36_000,
-            maxTransientAttempts: 4,
-          });
-        } catch (primaryErr) {
-          const primaryMsg = primaryErr instanceof Error ? primaryErr.message : String(primaryErr || '');
-          if (classifyGeminiRetryAction(primaryMsg) === 'fatal' && !primaryMsg.includes('404')) {
-            throw primaryErr;
+        let response: Awaited<ReturnType<typeof runWithModel>> | null = null;
+        let usedGemModel = GEMINI_VISION_CASCADE[0].model;
+        let lastCascadeError: unknown = null;
+
+        for (const spec of GEMINI_VISION_CASCADE) {
+          usedGemModel = spec.model;
+          try {
+            response = await runWithModel(spec.model, spec.thinkingLevel, spec.timeoutMs, {
+              maxTotalMs: spec.maxTotalMs,
+              maxTransientAttempts: spec.maxTransientAttempts,
+            });
+            break;
+          } catch (modelErr) {
+            lastCascadeError = modelErr;
+            const msg = modelErr instanceof Error ? modelErr.message : String(modelErr || '');
+            const lower = msg.toLowerCase();
+            if (
+              lower.includes('payload size exceeds') ||
+              lower.includes('unable to process input image') ||
+              lower.includes('gemini_not_configured')
+            ) {
+              throw modelErr;
+            }
           }
-          usedGemModel = 'gemini-4-hydrogen';
-          response = await runWithModel('gemini-4-hydrogen', ThinkingLevel.LOW, 28_000, {
-            maxTotalMs: 45_000,
-          });
+        }
+
+        if (!response) {
+          throw lastCascadeError || new Error('All Gemini Vision models failed.');
         }
 
         const jsonText = (response.text ?? '').trim();
@@ -960,6 +1001,9 @@ Return ONLY valid JSON: {"stance":"APPROVE"|"CAUTION"|"REJECT","confidence":0-10
                     .map((n) => `${n.headline} (${n.goldImpact})`)
                     .join(' | ')
                 : 'Unavailable',
+            onModelError: (modelId, message) => {
+              runtimeStore.recordApiError('CloudflareAI', `${modelId}: ${message}`, 'error');
+            },
           })
         : Promise.resolve([]),
       !skipGptReview ? runCloudGptCouncilMember() : Promise.resolve(),
