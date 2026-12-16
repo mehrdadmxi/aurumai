@@ -92,11 +92,16 @@ function createBrushedGoldMaps(): {
   return { colorMap, roughnessMap, bumpMap };
 }
 
-export function GoldSphereHero3D() {
+interface GoldSphereHero3DProps {
+  suspended?: boolean;
+}
+
+export function GoldSphereHero3D({ suspended = false }: GoldSphereHero3DProps) {
   const mountRef = useRef<HTMLDivElement | null>(null);
   const [webglFailed, setWebglFailed] = useState(false);
 
   useEffect(() => {
+    if (suspended) return;
     const container = mountRef.current;
     if (!container) return;
 
@@ -127,8 +132,8 @@ export function GoldSphereHero3D() {
       return;
     }
 
-    const width = Math.max(280, container.clientWidth);
-    const height = Math.max(280, container.clientHeight);
+    const width = Math.max(120, container.clientWidth);
+    const height = Math.max(120, container.clientHeight);
 
     renderer.outputColorSpace = THREE.SRGBColorSpace;
     renderer.toneMapping = THREE.ACESFilmicToneMapping;
@@ -144,7 +149,7 @@ export function GoldSphereHero3D() {
 
     const scene = new THREE.Scene();
     const camera = new THREE.PerspectiveCamera(40, width / height, 0.1, 100);
-    camera.position.set(0, 0.15, 5.4);
+    camera.position.set(0, -0.06, 5.75);
 
     // Studio reflection environment for authentic metallic gold speculars
     const pmremGenerator = new THREE.PMREMGenerator(renderer);
@@ -332,14 +337,17 @@ export function GoldSphereHero3D() {
 
     const onResize = () => {
       if (!container) return;
-      const w = Math.max(240, container.clientWidth);
-      const h = Math.max(240, container.clientHeight);
+      const w = Math.max(120, container.clientWidth);
+      const h = Math.max(120, container.clientHeight);
       camera.aspect = w / h;
       camera.updateProjectionMatrix();
       renderer.setSize(w, h, false);
       renderer.render(scene, camera);
     };
     window.addEventListener('resize', onResize);
+    const resizeObserver =
+      typeof ResizeObserver !== 'undefined' ? new ResizeObserver(onResize) : null;
+    resizeObserver?.observe(container);
 
     const startTimeMs = performance.now();
     let lastTimeMs = startTimeMs;
@@ -380,7 +388,7 @@ export function GoldSphereHero3D() {
       heroGroup.rotation.y = currentRotY;
       heroGroup.rotation.x = currentRotX;
       heroGroup.rotation.z = Math.sin(elapsed * 0.45) * 0.12;
-      heroGroup.position.y = Math.sin(elapsed * 1.15) * 0.08;
+      heroGroup.position.y = 0.08 + Math.sin(elapsed * 1.15) * 0.05;
 
       // Core sphere spins continuously across all 3 axes
       goldSphere.rotation.y += delta * 0.65;
@@ -431,6 +439,7 @@ export function GoldSphereHero3D() {
       window.removeEventListener('pointercancel', onPointerUp);
       canvas.removeEventListener('webglcontextlost', onContextLost);
       window.removeEventListener('resize', onResize);
+      resizeObserver?.disconnect();
 
       sphereGeo.dispose();
       sphereMat.dispose();
@@ -453,11 +462,11 @@ export function GoldSphereHero3D() {
         container.removeChild(canvas);
       }
     };
-  }, []);
+  }, [suspended]);
 
   return (
     <div className="w-full flex flex-col items-center">
-      <div className="relative w-full h-[260px] sm:h-[380px] lg:h-[460px] flex items-center justify-center">
+      <div className="relative w-full h-[212px] sm:h-[300px] lg:h-[370px] flex items-center justify-center">
         {webglFailed ? (
           <div className="w-64 h-64 rounded-full bg-gradient-to-br from-[#F3E5AB] via-[#D4AF37] to-[#5C430D] border border-[#D4AF37]/40 shadow-2xl" />
         ) : (

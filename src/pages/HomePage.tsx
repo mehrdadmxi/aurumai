@@ -10,6 +10,7 @@ interface HomePageProps {
   marketLoading: boolean;
   onRefreshMarket: () => void;
   onNavigate: (page: AppPage) => void;
+  defer3D?: boolean;
 }
 
 export function HomePage({
@@ -18,37 +19,38 @@ export function HomePage({
   marketLoading,
   onRefreshMarket,
   onNavigate,
+  defer3D = false,
 }: HomePageProps) {
   const t = getT(language);
   const ArrowIcon = language === 'fa' ? ArrowLeft : ArrowRight;
 
   return (
-    <div className="space-y-12">
+    <div className="space-y-6 sm:space-y-10">
       {/* Cinematic Hero with 3D Metallic Golden Sphere */}
-      <section className="aurum-glass-strong rounded-2xl p-6 sm:p-10 relative overflow-hidden">
-        <div className="grid grid-cols-1 lg:grid-cols-12 gap-8 items-center">
-          <div className="lg:col-span-6 space-y-5 z-10 order-last lg:order-first">
+      <section className="aurum-glass-strong rounded-2xl p-4 sm:p-7 lg:p-9 relative overflow-hidden">
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-3 sm:gap-6 lg:gap-8 items-start lg:items-center">
+          <div className="lg:col-span-6 space-y-2.5 sm:space-y-4 z-10 order-last lg:order-first">
             <p className="aurum-fade-in text-xs font-medium tracking-wide text-[#D4AF37]">
               {t.hero.eyebrow}
             </p>
-            <h1 className="aurum-fade-in aurum-fade-delay-1 text-4xl sm:text-5xl lg:text-6xl font-bold tracking-tight aurum-gold-gradient-text font-display-serif">
+            <h1 className="aurum-fade-in aurum-fade-delay-1 text-3xl sm:text-5xl lg:text-6xl font-bold tracking-tight aurum-gold-gradient-text font-display-serif">
               {t.hero.title}
             </h1>
-            <p className="aurum-fade-in aurum-fade-delay-2 text-xl sm:text-2xl font-semibold text-[#F5F2EB] leading-snug">
+            <p className="aurum-fade-in aurum-fade-delay-2 text-lg sm:text-2xl font-semibold text-[#F5F2EB] leading-snug">
               {t.hero.slogan}
             </p>
-            <p className="aurum-fade-in aurum-fade-delay-2 text-sm font-medium text-[#F3E5AB]">
+            <p className="aurum-fade-in aurum-fade-delay-2 text-xs sm:text-sm font-medium text-[#F3E5AB]">
               {t.hero.secondarySlogan}
             </p>
-            <p className="aurum-fade-in aurum-fade-delay-3 text-sm sm:text-base text-[#9A9891] leading-relaxed max-w-xl">
+            <p className="aurum-fade-in aurum-fade-delay-3 text-xs sm:text-base text-[#9A9891] leading-relaxed max-w-xl">
               {t.hero.description}
             </p>
 
-            <div className="aurum-fade-in aurum-fade-delay-4 flex flex-wrap items-center gap-3 pt-2">
+            <div className="aurum-fade-in aurum-fade-delay-4 flex flex-wrap items-center gap-3 pt-1">
               <button
                 type="button"
                 onClick={() => onNavigate('analysis')}
-                className="aurum-gold-btn inline-flex items-center gap-2 px-6 py-3 rounded-xl text-sm font-semibold whitespace-nowrap shrink-0"
+                className="aurum-gold-btn inline-flex items-center gap-2 px-5 sm:px-6 py-2.5 sm:py-3 rounded-xl text-xs sm:text-sm font-semibold whitespace-nowrap shrink-0"
               >
                 <span>{t.hero.primaryCta}</span>
                 <ArrowIcon className="w-4 h-4" />
@@ -56,15 +58,15 @@ export function HomePage({
               <button
                 type="button"
                 onClick={() => onNavigate('dashboard')}
-                className="inline-flex items-center gap-2 px-6 py-3 rounded-xl text-sm font-medium border border-[#D4AF37]/30 text-[#F3E5AB] hover:bg-[#D4AF37]/10 transition-colors whitespace-nowrap shrink-0"
+                className="inline-flex items-center gap-2 px-5 sm:px-6 py-2.5 sm:py-3 rounded-xl text-xs sm:text-sm font-medium border border-[#D4AF37]/30 text-[#F3E5AB] hover:bg-[#D4AF37]/10 transition-colors whitespace-nowrap shrink-0"
               >
                 <span>{t.hero.secondaryCta}</span>
               </button>
             </div>
           </div>
 
-          <div className="lg:col-span-6 order-first lg:order-last">
-            <GoldSphereHero3D />
+          <div className="lg:col-span-6 order-first lg:order-last -mt-1 sm:mt-0">
+            <GoldSphereHero3D suspended={defer3D} />
           </div>
         </div>
       </section>

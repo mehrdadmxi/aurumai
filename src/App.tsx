@@ -36,6 +36,7 @@ import {
   saveReportToLocalHistory,
 } from './lib/storage.ts';
 import { AppShell } from './components/AppShell.tsx';
+import { AurumLaunchLogo3D } from './components/AurumLaunchLogo3D.tsx';
 import { HomePage } from './pages/HomePage.tsx';
 import { DashboardPage } from './pages/DashboardPage.tsx';
 import { AnalysisPage } from './pages/AnalysisPage.tsx';
@@ -52,6 +53,7 @@ import { AdminPage } from './pages/AdminPage.tsx';
 export default function App() {
   const [language, setLanguage] = useState<Language>(() => loadSavedLanguage());
   const [activePage, setActivePage] = useState<AppPage>('home');
+  const [showLaunchIntro, setShowLaunchIntro] = useState(true);
 
   const [market, setMarket] = useState<GoldMarketData | null>(null);
   const [sessionTicks, setSessionTicks] = useState<Array<{ time: string; price: number }>>([]);
@@ -538,15 +540,26 @@ export default function App() {
   const effectiveDailyLimit = effectiveTier === 'VIP' ? vipLimit : dailyLimit;
   const remainingQuota = Math.max(0, effectiveDailyLimit - usedToday);
 
+  const handleLaunchComplete = useCallback(() => {
+    setShowLaunchIntro(false);
+  }, []);
+
   return (
-    <AppShell
-      language={language}
-      onToggleLanguage={handleToggleLanguage}
-      activePage={activePage}
-      onNavigate={setActivePage}
-      market={market}
-      tier={effectiveTier}
-    >
+    <>
+      {showLaunchIntro && (
+        <AurumLaunchLogo3D
+          language={language}
+          onComplete={handleLaunchComplete}
+        />
+      )}
+      <AppShell
+        language={language}
+        onToggleLanguage={handleToggleLanguage}
+        activePage={activePage}
+        onNavigate={setActivePage}
+        market={market}
+        tier={effectiveTier}
+      >
       {activePage === 'home' && (
         <HomePage
           language={language}
@@ -554,6 +567,7 @@ export default function App() {
           marketLoading={marketLoading}
           onRefreshMarket={() => fetchGold(true)}
           onNavigate={setActivePage}
+          defer3D={showLaunchIntro}
         />
       )}
 
@@ -685,6 +699,7 @@ export default function App() {
           onSubscriptionChanged={fetchSubscription}
         />
       )}
-    </AppShell>
+      </AppShell>
+    </>
   );
 }

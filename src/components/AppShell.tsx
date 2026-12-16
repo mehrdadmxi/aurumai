@@ -180,7 +180,7 @@ export function AppShell({
           </div>
         </header>
 
-        <main className="flex-1 w-full max-w-[1320px] mx-auto px-4 sm:px-8 py-6 sm:py-8">
+        <main className="flex-1 w-full max-w-[1320px] mx-auto px-4 sm:px-8 pt-3 pb-6 sm:py-6">
           {children}
         </main>
       </div>
