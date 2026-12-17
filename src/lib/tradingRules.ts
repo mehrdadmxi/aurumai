@@ -625,14 +625,30 @@ export function parseApiKeyPool(...sources: Array<string | undefined>): string[]
     'REPLACE_ME',
   ]);
   const candidates: string[] = [];
+  const cleanCandidate = (token: string): string => {
+    let cleaned = token
+      .replace(/[\u200B-\u200D\uFEFF]/g, '')
+      .trim()
+      .replace(/^['"`]|['"`]$/g, '')
+      .trim();
+    const kvMatch = cleaned.match(
+      /^(?:[A-Z0-9_]*(?:KEY|TOKEN|SECRET|API)[A-Z0-9_]*|key|token)\s*[:=]\s*(.+)$/i
+    );
+    if (kvMatch?.[1]) {
+      cleaned = kvMatch[1].trim().replace(/^['"`]|['"`]$/g, '').trim();
+    }
+    cleaned = cleaned.replace(/^[:=]+|[:=]+$/g, '').trim();
+    if (/^(?:bearer|api[_-]?key|token|key)$/i.test(cleaned)) {
+      return '';
+    }
+    return cleaned;
+  };
+
   const pushSplit = (raw?: string) => {
     if (!raw || typeof raw !== 'string') return;
     for (const part of raw.split(/[\s,;،؛|]+/)) {
-      const trimmed = part
-        .replace(/[\u200B-\u200D\uFEFF]/g, '')
-        .trim()
-        .replace(/^['"]|['"]$/g, '');
-      if (trimmed) candidates.push(trimmed);
+      const cleaned = cleanCandidate(part);
+      if (cleaned) candidates.push(cleaned);
     }
   };
 

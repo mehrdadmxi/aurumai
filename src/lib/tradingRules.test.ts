@@ -301,6 +301,10 @@ test('parseApiKeyPool deduplicates pool keys, strips quotes/placeholders, and ke
     ['AQ.K1', 'AQ.K2', 'AQ.K3']
   );
   assert.deepEqual(parseApiKeyPool('MY_GEMINI_API_KEY, YOUR_GEMINI_API_KEY', ''), []);
+  assert.deepEqual(
+    parseApiKeyPool('GEMINI_API_KEY="AIzaPastedEnv1" Bearer AIzaPastedEnv2 key=AIzaPastedEnv3', ''),
+    ['AIzaPastedEnv1', 'AIzaPastedEnv2', 'AIzaPastedEnv3']
+  );
 });
 
 test('classifyGeminiRetryAction classifies 429, 403, 503, timeouts, and 400 properly', () => {

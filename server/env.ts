@@ -87,6 +87,8 @@ const KNOWN_ENV_KEYS = [
   'NEWS_API_KEY',
   'NEWS_RSS_URLS',
   'NEWS_RSS_URLS2',
+  'NEWS_RSS_URLS3',
+  'NEWS_RSS_URLS4',
   'ADMIN_USERNAME',
   'ADMIN_PASSWORD',
   'ADMIN_SECRET',
@@ -231,11 +233,16 @@ export function clearRuntimeEnvForTests(): void {
 }
 
 export function getEnvVar(key: string): string | undefined {
-  const proc = (globalThis as { process?: { env?: Record<string, string | undefined> } }).process;
-  const procVal =
-    proc?.env && Object.prototype.hasOwnProperty.call(proc.env, key)
-      ? proc.env[key]
-      : undefined;
+  let procVal: string | undefined;
+  try {
+    const proc = (globalThis as { process?: { env?: Record<string, string | undefined> } }).process;
+    const raw = proc?.env?.[key];
+    if (typeof raw === 'string') {
+      procVal = raw;
+    }
+  } catch {
+    // process.env unavailable or proxy trap error
+  }
   const scopedVal = requestEnvStorage?.getStore()?.envMap.get(key);
   const runtimeVal = runtimeEnv.get(key);
 

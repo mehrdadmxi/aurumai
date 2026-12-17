@@ -502,8 +502,8 @@ export function AnalysisPage({ language, onAnalysisComplete }: AnalysisPageProps
                 ? undefined
                 : isMissing
                   ? language === 'fa'
-                    ? 'برای فعال‌سازی Gemini روی Cloudflare Pages، متغیر GEMINI_API_KEY را در Settings > Variables and Secrets (Production و Preview) ثبت کرده و Redeploy کنید.'
-                    : 'Set GEMINI_API_KEY under Cloudflare Pages Settings > Variables and Secrets (Production & Preview) and Redeploy.'
+                    ? 'برای اعمال GEMINI_API_KEY در Cloudflare Pages، متغیر را در Settings > Variables and Secrets (هر دو بخش Production و Preview) ذخیره کرده و حتماً یک دیپلوی جدید (New deployment / Push جدید، نه Retry روی نسخه قدیمی) اجرا کنید.'
+                    : 'To apply GEMINI_API_KEY on Cloudflare Pages, save it under Settings > Variables and Secrets (both Production & Preview) and trigger a fresh deployment (new push/build, not Retry on an old snapshot).'
                   : undefined;
 
               return (
