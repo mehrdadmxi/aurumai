@@ -11,6 +11,7 @@ import { hasCloudflareAiAccess, probeCloudflareAi } from './cloudflareAiService.
 import { runtimeStore } from './config.ts';
 import { getEnvVar } from './env.ts';
 import {
+  clearGeminiKeyCooldown,
   getGeminiApiKeys,
   getGeminiPoolMaskedSummary,
   markGeminiKeyAuthBlocked,
@@ -71,34 +72,57 @@ async function probeGeminiKeys(): Promise<LiveApiProbeResult> {
     };
   }
 
+  const probeModels: Array<{ model: string; thinkingLevel?: ThinkingLevel }> = [
+    { model: 'gemini-3.5-flash-lite', thinkingLevel: ThinkingLevel.MINIMAL },
+    { model: 'gemini-4-hydrogen', thinkingLevel: ThinkingLevel.LOW },
+    { model: 'gemini-2.5-flash' },
+  ];
+
   const perKeyChecks = await Promise.all(
     keys.map(async (apiKey, index) => {
-      try {
-        const ai = new GoogleGenAI({
-          apiKey,
-          httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
-        });
-        const res = await ai.models.generateContent({
-          model: 'gemini-3.5-flash-lite',
-          contents: 'Reply OK',
-          config: {
-            thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL },
-            abortSignal: AbortSignal.timeout(7_000),
-          },
-        });
-        const ok = Boolean((res.text ?? '').trim());
-        return { index, ok, error: ok ? '' : 'Empty response', action: 'ok' as const };
-      } catch (err) {
-        const rawMsg = err instanceof Error ? `${err.name} ${err.message}` : String(err || '');
-        const action = classifyGeminiRetryAction(rawMsg);
-        if (action === 'rotate_auth') {
-          markGeminiKeyAuthBlocked(apiKey, 'auth');
+      const ai = new GoogleGenAI({
+        apiKey,
+        httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
+      });
+      let lastError = 'Empty response';
+      let lastAction: 'ok' | 'rotate_auth' | 'rotate_cooldown' | 'retry_transient' | 'fatal' = 'fatal';
+
+      for (const candidate of probeModels) {
+        try {
+          const res = await ai.models.generateContent({
+            model: candidate.model,
+            contents: 'Reply OK',
+            config: {
+              ...(candidate.thinkingLevel ? { thinkingConfig: { thinkingLevel: candidate.thinkingLevel } } : {}),
+              abortSignal: AbortSignal.timeout(7_000),
+            },
+          });
+          if ((res.text ?? '').trim()) {
+            clearGeminiKeyCooldown(apiKey, candidate.model);
+            clearGeminiKeyCooldown(apiKey, 'gemini-3.5-flash-lite');
+            return { index, ok: true, model: candidate.model, error: '', action: 'ok' as const };
+          }
+          lastError = 'Empty response';
+        } catch (err) {
+          const rawMsg = err instanceof Error ? `${err.name} ${err.message}` : String(err || '');
+          const action = classifyGeminiRetryAction(rawMsg);
+          lastAction = action;
+          lastError = redactPossibleKey(rawMsg);
+          if (action === 'rotate_auth') {
+            markGeminiKeyAuthBlocked(apiKey, 'auth');
+            break;
+          }
+          if (action !== 'fatal' && !/404|not_found|not found|unsupported/i.test(rawMsg)) {
+            break;
+          }
         }
-        return { index, ok: false, error: redactPossibleKey(rawMsg), action };
       }
+
+      return { index, ok: false, model: '', error: lastError, action: lastAction };
     })
   );
 
+  const firstHealthy = perKeyChecks.find((c) => c.ok);
   const healthyCount = perKeyChecks.filter((c) => c.ok).length;
   const authInvalidCount = perKeyChecks.filter((c) => c.action === 'rotate_auth').length;
   const poolSummary = getGeminiPoolMaskedSummary('gemini-3.5-flash-lite');
@@ -106,7 +130,7 @@ async function probeGeminiKeys(): Promise<LiveApiProbeResult> {
   if (healthyCount > 0) {
     runtimeStore.recordApiSuccess('Gemini');
     const detailParts = [
-      `${healthyCount}/${poolSummary.totalKeys} keys active (gemini-3.5-flash-lite / 3.1-flash-lite)`,
+      `${healthyCount}/${poolSummary.totalKeys} keys active (${firstHealthy?.model || 'gemini-3.5-flash-lite'})`,
     ];
     if (authInvalidCount > 0) {
       detailParts.push(`${authInvalidCount} key(s) invalid and skipped automatically`);

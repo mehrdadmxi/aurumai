@@ -33,10 +33,45 @@ export function getAiBinding(): CloudflareAiRuntimeBinding | null {
   return runtimeAiBinding;
 }
 
+const ENV_PLACEHOLDERS = new Set([
+  'MY_GEMINI_API_KEY',
+  'YOUR_GEMINI_API_KEY',
+  'GEMINI_API_KEY',
+  'MY_OPENAI_API_KEY',
+  'YOUR_OPENAI_API_KEY',
+  'OPENAI_API_KEY',
+  'MY_GOLDAPI_API_KEY',
+  'MY_APIFY_API_TOKEN',
+  'MY_NEWS_API_KEY',
+  'MY_MARKETAUX_API_KEY',
+  'REPLACE_ME',
+]);
+
+function isUsableEnvValue(val: string | undefined): val is string {
+  if (typeof val !== 'string') return false;
+  const trimmed = val.trim();
+  if (!trimmed) return false;
+  return !ENV_PLACEHOLDERS.has(trimmed.toUpperCase());
+}
+
+export function clearRuntimeEnvForTests(): void {
+  runtimeEnv.clear();
+  runtimeAiBinding = null;
+}
+
 export function getEnvVar(key: string): string | undefined {
   const proc = (globalThis as { process?: { env?: Record<string, string | undefined> } }).process;
-  if (proc?.env && Object.prototype.hasOwnProperty.call(proc.env, key)) {
-    return proc.env[key];
+  const procVal =
+    proc?.env && Object.prototype.hasOwnProperty.call(proc.env, key)
+      ? proc.env[key]
+      : undefined;
+  const runtimeVal = runtimeEnv.get(key);
+
+  if (isUsableEnvValue(procVal)) {
+    return procVal;
   }
-  return runtimeEnv.get(key);
+  if (isUsableEnvValue(runtimeVal)) {
+    return runtimeVal;
+  }
+  return procVal !== undefined ? procVal : runtimeVal;
 }

@@ -467,23 +467,38 @@ export function AnalysisPage({ language, onAnalysisComplete }: AnalysisPageProps
             <h2 className="text-sm font-semibold text-[#F3E5AB]">{t.specialistsTitle}</h2>
           </div>
           <div className="flex flex-wrap items-center gap-2">
-            {typeof gptStatus.geminiConfigured === 'boolean' && (
-              <span
-                className={`text-[11px] font-medium px-2.5 py-0.5 rounded-md border ${
-                  gptStatus.geminiConfigured && (gptStatus.geminiHealthyKeys ?? 0) > 0
-                    ? 'border-emerald-500/35 bg-emerald-950/35 text-emerald-300'
-                    : 'border-rose-500/35 bg-rose-950/35 text-rose-300'
-                }`}
-              >
-                {gptStatus.geminiConfigured && (gptStatus.geminiHealthyKeys ?? 0) > 0
+            {typeof gptStatus.geminiConfigured === 'boolean' && (() => {
+              const isHealthy = gptStatus.geminiConfigured && (gptStatus.geminiHealthyKeys ?? 0) > 0;
+              const reason = gptStatus.geminiStatusReason;
+              const isMissing = !gptStatus.geminiConfigured || reason === 'missing_env';
+              const badgeClass = isHealthy
+                ? 'border-emerald-500/35 bg-emerald-950/35 text-emerald-300'
+                : isMissing
+                  ? 'border-rose-500/35 bg-rose-950/35 text-rose-300'
+                  : 'border-amber-500/35 bg-amber-950/35 text-amber-300';
+
+              const label = isHealthy
+                ? language === 'fa'
+                  ? `Gemini Vision فعال (${gptStatus.geminiHealthyKeys}/${gptStatus.geminiTotalKeys})`
+                  : `Gemini Vision Ready (${gptStatus.geminiHealthyKeys}/${gptStatus.geminiTotalKeys})`
+                : isMissing
                   ? language === 'fa'
-                    ? `Gemini Vision فعال (${gptStatus.geminiHealthyKeys}/${gptStatus.geminiTotalKeys})`
-                    : `Gemini Vision Ready (${gptStatus.geminiHealthyKeys}/${gptStatus.geminiTotalKeys})`
-                  : language === 'fa'
-                    ? 'Gemini Vision غیرفعال / بدون کلید معتبر'
-                    : 'Gemini Vision Unavailable'}
-              </span>
-            )}
+                    ? 'Gemini: کلید در سرور یافت نشد (یا نیاز به Redeploy)'
+                    : 'Gemini: Key missing in env (or needs Redeploy)'
+                  : reason === 'auth_blocked'
+                    ? language === 'fa'
+                      ? 'Gemini: خطای احراز هویت کلید (جایگزینی خودکار Cloudflare فعال)'
+                      : 'Gemini: Key auth failed (Cloudflare fallback active)'
+                    : language === 'fa'
+                      ? 'Gemini: سهمیه/محدودیت موقت (جایگزینی خودکار Cloudflare فعال)'
+                      : 'Gemini: Quota/cooldown (Cloudflare fallback active)';
+
+              return (
+                <span className={`text-[11px] font-medium px-2.5 py-0.5 rounded-md border ${badgeClass}`}>
+                  {label}
+                </span>
+              );
+            })()}
             <span
               className={`text-[11px] font-medium px-2.5 py-0.5 rounded-md border ${
                 gptStatus.cloudflareAiConfigured

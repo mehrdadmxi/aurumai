@@ -11,6 +11,7 @@ export interface GptValidationStatus {
   geminiConfigured?: boolean;
   geminiHealthyKeys?: number;
   geminiTotalKeys?: number;
+  geminiStatusReason?: 'ready' | 'missing_env' | 'auth_blocked' | 'quota_cooldown' | 'transient_error';
 }
 
 export interface GptValidationResponse {
@@ -70,6 +71,9 @@ export async function getGptValidationStatus(): Promise<GptValidationStatus> {
         : {}),
       ...(typeof payload.geminiTotalKeys === 'number'
         ? { geminiTotalKeys: payload.geminiTotalKeys }
+        : {}),
+      ...(typeof payload.geminiStatusReason === 'string'
+        ? { geminiStatusReason: payload.geminiStatusReason }
         : {}),
     };
   } catch {
@@ -212,7 +216,7 @@ export function applyGptValidationToReport(
     ];
     nextAiCouncil = synthesizeAiCouncilVerdicts({
       entryDirection: report.decision,
-      visionPrimaryModel: report.visionProvider || 'gemini-3.1-flash-lite',
+      visionPrimaryModel: report.visionProvider || 'gemini-3.5-flash-lite',
       verdicts: updatedVerdicts,
     });
   }

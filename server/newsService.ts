@@ -178,16 +178,17 @@ function categorizeHeadline(title: string): {
 
 const TRANSLATION_MODEL_CASCADE: Array<{
   model: string;
-  thinkingLevel: ThinkingLevel;
+  thinkingLevel?: ThinkingLevel;
   timeoutMs: number;
 }> = [
   { model: 'gemini-3.5-flash-lite', thinkingLevel: ThinkingLevel.MINIMAL, timeoutMs: 10_000 },
-  { model: 'gemini-3.1-flash-lite', thinkingLevel: ThinkingLevel.MINIMAL, timeoutMs: 5_000 },
+  { model: 'gemini-4-hydrogen', thinkingLevel: ThinkingLevel.LOW, timeoutMs: 8_000 },
+  { model: 'gemini-2.5-flash', timeoutMs: 8_000 },
 ];
 
 async function translateBatchWithGeminiModel(
   batch: NewsItem[],
-  spec: { model: string; thinkingLevel: ThinkingLevel; timeoutMs: number }
+  spec: { model: string; thinkingLevel?: ThinkingLevel; timeoutMs: number }
 ): Promise<Array<{ id: string; headlineFa: string; summaryFa?: string }>> {
   const shortToRealId = new Map<string, string>();
   const inputPayload = batch.map((item, idx) => {
@@ -208,7 +209,7 @@ async function translateBatchWithGeminiModel(
         config: {
           systemInstruction:
             'You are a professional financial translator specializing in macroeconomics, Federal Reserve policy, inflation, and XAUUSD gold news. Translate English headlines and summaries into concise, accurate Persian (Farsi) without adding invented facts.',
-          thinkingConfig: { thinkingLevel: spec.thinkingLevel },
+          ...(spec.thinkingLevel ? { thinkingConfig: { thinkingLevel: spec.thinkingLevel } } : {}),
           responseMimeType: 'application/json',
           responseSchema: {
             type: Type.ARRAY,
@@ -229,7 +230,7 @@ async function translateBatchWithGeminiModel(
       modelScope: spec.model,
       timeoutMs: spec.timeoutMs,
       maxTotalMs: spec.timeoutMs + 6_000,
-      maxTransientAttempts: 4,
+      maxTransientAttempts: 3,
     }
   );
 

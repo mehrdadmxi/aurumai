@@ -328,6 +328,7 @@ export async function handleApiRequest(context: PagesContext): Promise<Response>
         geminiConfigured: geminiSummary.configured,
         geminiHealthyKeys: geminiSummary.healthyKeys,
         geminiTotalKeys: geminiSummary.totalKeys,
+        geminiStatusReason: geminiSummary.statusReason,
       });
     }
 

@@ -6,8 +6,8 @@ import {
 } from '../src/lib/tradingRules.ts';
 import { getEnvVar } from './env.ts';
 
-const QUOTA_COOLDOWN_MS = 30 * 60 * 1000; // 30 minutes cooldown after 429 on a model
-const AUTH_COOLDOWN_MS = 6 * 60 * 60 * 1000; // 6 hours cooldown for invalid/blocked key
+const QUOTA_COOLDOWN_MS = 10 * 60 * 1000; // 10 minutes cooldown after 429 on a model
+const AUTH_COOLDOWN_MS = 10 * 60 * 1000; // 10 minutes cooldown for invalid/blocked key
 
 const keyCooldowns = new Map<string, { until: number; reason: string }>();
 let roundRobinCursor = 0;
@@ -17,12 +17,28 @@ function cooldownSlot(modelScope: string, apiKey: string): string {
 }
 
 export function getGeminiApiKeys(): string[] {
-  return parseApiKeyPool(getEnvVar('GEMINI_API_KEY'), getEnvVar('GEMINI_API_KEYS'));
+  return parseApiKeyPool(
+    getEnvVar('GEMINI_API_KEY'),
+    getEnvVar('GEMINI_API_KEYS'),
+    getEnvVar('GOOGLE_API_KEY'),
+    getEnvVar('GOOGLE_GEMINI_API_KEY'),
+    getEnvVar('GOOGLE_GENERATIVE_AI_API_KEY'),
+    getEnvVar('GEMINI_KEY'),
+    getEnvVar('VITE_GEMINI_API_KEY')
+  );
 }
 
 export function clearGeminiCooldownsForTests(): void {
   keyCooldowns.clear();
   roundRobinCursor = 0;
+}
+
+export function clearGeminiKeyCooldown(apiKey: string, modelScope?: string): void {
+  if (!apiKey) return;
+  keyCooldowns.delete(cooldownSlot('*', apiKey));
+  if (modelScope) {
+    keyCooldowns.delete(cooldownSlot(modelScope, apiKey));
+  }
 }
 
 export function markGeminiKeyAuthBlocked(apiKey: string, reason = 'auth'): void {
@@ -38,19 +54,57 @@ export function isGeminiKeyAuthBlocked(apiKey: string, now = Date.now()): boolea
   return Boolean(authBlocked && now < authBlocked.until);
 }
 
-export function getGeminiPoolMaskedSummary(modelScope = 'gemini-3.5-flash-lite'): {
+export type GeminiPoolStatusReason =
+  | 'ready'
+  | 'missing_env'
+  | 'auth_blocked'
+  | 'quota_cooldown'
+  | 'transient_error';
+
+const DEFAULT_GEMINI_CASCADE_MODELS = [
+  'gemini-3.5-flash-lite',
+  'gemini-4-hydrogen',
+  'gemini-2.5-flash',
+] as const;
+
+export function getGeminiPoolMaskedSummary(modelScope?: string): {
   configured: boolean;
   totalKeys: number;
   healthyKeys: number;
   maskedDisplay: string;
+  statusReason: GeminiPoolStatusReason;
 } {
   const keys = getGeminiApiKeys();
   const now = Date.now();
+  const scopesToCheck = modelScope ? [modelScope] : [...DEFAULT_GEMINI_CASCADE_MODELS];
+  let authBlockedCount = 0;
+  let quotaCount = 0;
+  let transientCount = 0;
+
   const healthy = keys.filter((k) => {
     const authBlocked = keyCooldowns.get(cooldownSlot('*', k));
-    if (authBlocked && now < authBlocked.until) return false;
-    const modelBlocked = keyCooldowns.get(cooldownSlot(modelScope, k));
-    return !modelBlocked || now >= modelBlocked.until;
+    if (authBlocked && now < authBlocked.until) {
+      authBlockedCount += 1;
+      return false;
+    }
+    let hasHealthyModel = false;
+    let sawQuota = false;
+    let sawTransient = false;
+    for (const scope of scopesToCheck) {
+      const modelBlocked = keyCooldowns.get(cooldownSlot(scope, k));
+      if (!modelBlocked || now >= modelBlocked.until) {
+        hasHealthyModel = true;
+        break;
+      }
+      if (modelBlocked.reason === 'quota') sawQuota = true;
+      else sawTransient = true;
+    }
+    if (!hasHealthyModel) {
+      if (sawQuota) quotaCount += 1;
+      else if (sawTransient) transientCount += 1;
+      return false;
+    }
+    return true;
   });
 
   if (keys.length === 0) {
@@ -59,8 +113,18 @@ export function getGeminiPoolMaskedSummary(modelScope = 'gemini-3.5-flash-lite')
       totalKeys: 0,
       healthyKeys: 0,
       maskedDisplay: 'Not configured',
+      statusReason: 'missing_env',
     };
   }
+
+  const statusReason: GeminiPoolStatusReason =
+    healthy.length > 0
+      ? 'ready'
+      : authBlockedCount >= keys.length
+        ? 'auth_blocked'
+        : quotaCount > 0
+          ? 'quota_cooldown'
+          : 'transient_error';
 
   const maskedPrimary = maskSecret(healthy[0] || keys[0]);
   return {
@@ -71,6 +135,7 @@ export function getGeminiPoolMaskedSummary(modelScope = 'gemini-3.5-flash-lite')
       keys.length > 1
         ? `${healthy.length}/${keys.length} healthy (${maskedPrimary})`
         : maskedPrimary,
+    statusReason,
   };
 }
 

@@ -157,6 +157,112 @@ export function extractTextFromCloudflareResponse(payload: unknown): string {
   return '';
 }
 
+function isReadableStreamLike(val: unknown): val is ReadableStream<Uint8Array> {
+  return (
+    Boolean(val) &&
+    typeof val === 'object' &&
+    typeof (val as { getReader?: unknown }).getReader === 'function'
+  );
+}
+
+function isThinkingModel(modelId: string): boolean {
+  return modelId === '@cf/google/gemma-4-26b-a4b-it' || modelId === '@cf/qwen/qwen3.8-27b';
+}
+
+export function extractSseDeltaFromEventData(dataStr: string): { content: string; reasoning: string } {
+  const trimmed = dataStr.trim();
+  if (!trimmed || trimmed === '[DONE]') return { content: '', reasoning: '' };
+  try {
+    const parsed = JSON.parse(trimmed) as {
+      response?: unknown;
+      output_text?: unknown;
+      choices?: Array<{ delta?: { content?: unknown; reasoning_content?: unknown } }>;
+    };
+    if (typeof parsed.response === 'string') {
+      return { content: parsed.response, reasoning: '' };
+    }
+    if (typeof parsed.output_text === 'string') {
+      return { content: parsed.output_text, reasoning: '' };
+    }
+    const delta = parsed.choices?.[0]?.delta;
+    return {
+      content: typeof delta?.content === 'string' ? delta.content : '',
+      reasoning: typeof delta?.reasoning_content === 'string' ? delta.reasoning_content : '',
+    };
+  } catch {
+    return { content: '', reasoning: '' };
+  }
+}
+
+async function readCloudflareSseStream(
+  stream: ReadableStream<Uint8Array>,
+  modelId: string,
+  totalTimeoutMs: number,
+  idleTimeoutMs = 15_000
+): Promise<string> {
+  const reader = stream.getReader();
+  const decoder = new TextDecoder();
+  const startedAt = Date.now();
+  let buffer = '';
+  let contentOut = '';
+  let reasoningOut = '';
+
+  const processLine = (line: string) => {
+    const clean = line.trim();
+    if (!clean.startsWith('data:')) return;
+    const payload = clean.slice(5).trim();
+    const { content, reasoning } = extractSseDeltaFromEventData(payload);
+    if (content) contentOut += content;
+    if (reasoning) reasoningOut += reasoning;
+  };
+
+  try {
+    while (true) {
+      const remainingTotal = totalTimeoutMs - (Date.now() - startedAt);
+      if (remainingTotal <= 0) {
+        if (contentOut.trim()) break;
+        throw new Error(`Cloudflare AI stream timed out (${modelId})`);
+      }
+      const stepTimeout = Math.min(idleTimeoutMs, remainingTotal);
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const readRes = await Promise.race([
+        reader.read().finally(() => {
+          if (timer) clearTimeout(timer);
+        }),
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(
+            () => reject(new Error(`Cloudflare AI stream timed out (${modelId})`)),
+            stepTimeout
+          );
+        }),
+      ]);
+
+      if (readRes.done) {
+        buffer += decoder.decode();
+        for (const line of buffer.split(/\r?\n/)) {
+          processLine(line);
+        }
+        break;
+      }
+
+      buffer += decoder.decode(readRes.value, { stream: true });
+      const lines = buffer.split(/\r?\n/);
+      buffer = lines.pop() ?? '';
+      for (const line of lines) {
+        processLine(line);
+      }
+    }
+  } finally {
+    await reader.cancel().catch(() => undefined);
+  }
+
+  const finalText = contentOut.trim() || reasoningOut.trim();
+  if (!finalText) {
+    throw new Error(`Cloudflare AI stream returned empty output (${modelId}).`);
+  }
+  return finalText;
+}
+
 function resolveRestBaseUrl(accountId: string): string {
   const gateway = (getEnvVar('CLOUDFLARE_AI_GATEWAY_URL') || '').trim().replace(/\/+$/, '');
   if (gateway) return gateway;
@@ -169,21 +275,30 @@ async function runCloudflareModelText(params: {
   temperature?: number;
   maxTokens?: number;
   timeoutMs?: number;
+  disableThinking?: boolean;
+  preferStream?: boolean;
   moondreamImageDataUrl?: string;
   moondreamPrompt?: string;
 }): Promise<string> {
-  const timeoutMs = params.timeoutMs ?? 12_000;
+  const timeoutMs = params.timeoutMs ?? 14_000;
   const temperature = params.temperature ?? 0.2;
   const maxTokens = params.maxTokens ?? 1200;
+  const disableThinking = params.disableThinking ?? true;
   const binding = getAiBinding();
+  const thinkingKwargs =
+    disableThinking && isThinkingModel(params.modelId)
+      ? { chat_template_kwargs: { enable_thinking: false } }
+      : {};
 
   let bindingError: unknown = null;
   if (binding) {
     const runWithTimeout = async (inputPayload: Record<string, unknown>) => {
       let timer: ReturnType<typeof setTimeout> | undefined;
       try {
-        return await Promise.race([
-          binding.run(params.modelId, inputPayload),
+        const raw = await Promise.race([
+          binding.run(params.modelId, inputPayload).finally(() => {
+            if (timer) clearTimeout(timer);
+          }),
           new Promise<never>((_, reject) => {
             timer = setTimeout(
               () => reject(new Error(`Cloudflare AI binding timed out (${params.modelId})`)),
@@ -191,6 +306,10 @@ async function runCloudflareModelText(params: {
             );
           }),
         ]);
+        if (isReadableStreamLike(raw)) {
+          return await readCloudflareSseStream(raw, params.modelId, timeoutMs, 14_000);
+        }
+        return extractTextFromCloudflareResponse(raw);
       } finally {
         if (timer) clearTimeout(timer);
       }
@@ -199,49 +318,64 @@ async function runCloudflareModelText(params: {
     try {
       if (params.moondreamImageDataUrl && params.moondreamPrompt) {
         try {
-          const rawNative = await runWithTimeout({
+          const text = await runWithTimeout({
             task: 'query',
             image: params.moondreamImageDataUrl,
             question: params.moondreamPrompt,
+            reasoning: false,
+            max_tokens: maxTokens,
+            stream: false,
           });
-          const text = extractTextFromCloudflareResponse(rawNative);
           if (text) return text;
-        } catch {
-          // Fall back to standard chat/messages interface below
+        } catch (mdErr) {
+          const mdMsg = mdErr instanceof Error ? mdErr.message : '';
+          if (/timed out/i.test(mdMsg)) throw mdErr;
+          // Fall back to standard chat/messages interface below if schema differs
         }
       }
 
       if (params.modelId === '@cf/openai/gpt-oss-20b') {
         try {
-          const rawResponses = await runWithTimeout({
+          const text = await runWithTimeout({
             input: params.messages,
           });
-          const text = extractTextFromCloudflareResponse(rawResponses);
           if (text) return text;
-        } catch {
-          // Fall back to standard messages schema below
+        } catch (gptOssErr) {
+          const msg = gptOssErr instanceof Error ? gptOssErr.message : '';
+          if (/timed out/i.test(msg)) throw gptOssErr;
         }
       }
 
-      try {
-        const raw = await runWithTimeout({
+      const executeChatAttempt = async (withThinkingKwargs: boolean, withStream: boolean) => {
+        const payload: Record<string, unknown> = {
           messages: params.messages,
           temperature,
           max_tokens: maxTokens,
-        });
-        const text = extractTextFromCloudflareResponse(raw);
+          ...(withStream ? { stream: true } : {}),
+          ...(withThinkingKwargs ? thinkingKwargs : {}),
+        };
+        return runWithTimeout(payload);
+      };
+
+      const wantStream = Boolean(params.preferStream);
+      const hasKwargs = Object.keys(thinkingKwargs).length > 0;
+
+      try {
+        const text = await executeChatAttempt(hasKwargs, wantStream);
         if (text) return text;
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err || '');
+        if (/timed out/i.test(msg)) {
+          throw err;
+        }
         if (params.modelId.includes('llama') && /agree|license|accept/i.test(msg)) {
           await runWithTimeout({ prompt: 'agree' }).catch(() => undefined);
-          const retryRaw = await runWithTimeout({
-            messages: params.messages,
-            temperature,
-            max_tokens: maxTokens,
-          });
-          const retryText = extractTextFromCloudflareResponse(retryRaw);
+          const retryText = await executeChatAttempt(hasKwargs, false);
           if (retryText) return retryText;
+        }
+        if (hasKwargs || wantStream) {
+          const fallbackText = await executeChatAttempt(false, false);
+          if (fallbackText) return fallbackText;
         }
         throw err;
       }
@@ -284,8 +418,10 @@ async function runCloudflareModelText(params: {
           task: 'query',
           image: params.moondreamImageDataUrl,
           question: params.moondreamPrompt,
+          reasoning: false,
+          max_tokens: maxTokens,
         }),
-        signal: AbortSignal.timeout(Math.min(timeoutMs, 6_000)),
+        signal: AbortSignal.timeout(Math.min(timeoutMs, 8_000)),
       });
       if (nativeRes.ok) {
         const nativeJson = await nativeRes.json();
@@ -342,6 +478,7 @@ async function runCloudflareModelText(params: {
       messages: params.messages,
       temperature,
       max_tokens: maxTokens,
+      ...thinkingKwargs,
     }),
     signal: AbortSignal.timeout(timeoutMs),
   });
@@ -367,7 +504,7 @@ async function runCloudflareModelText(params: {
       const runPayload =
         params.modelId === '@cf/openai/gpt-oss-20b'
           ? { input: params.messages }
-          : { messages: params.messages, temperature, max_tokens: maxTokens };
+          : { messages: params.messages, temperature, max_tokens: maxTokens, ...thinkingKwargs };
       const runRes = await fetch(runEndpoint, {
         method: 'POST',
         headers: {
@@ -446,13 +583,184 @@ export async function scoutChartWithMoondream(params: {
       ],
       temperature: 0.1,
       maxTokens: 180,
-      timeoutMs: 7_500,
+      timeoutMs: 8_000,
       moondreamImageDataUrl: params.chart5mDataUrl,
       moondreamPrompt: prompt,
     });
   } catch {
     return '';
   }
+}
+
+const REPORT_JSON_SHAPE_GUIDE = `{
+  "finalDecision": "BUY" | "SELL" | "NO TRADE",
+  "marketDirection": "string",
+  "chartInspections": [{ "timeframeSlot": "1H" | "15M" | "5M", "isFinancialChart": true, "detectedSymbol": "XAUUSD", "isXauusdOrGold": true, "detectedTimeframe": "1H", "matchesSelectedSlot": true, "isReadable": true, "priceAxisVisible": true, "timeAxisVisible": true, "visibleIndicators": [], "appearsIncompleteOrStale": false, "extractedCurrentPrice": null, "notes": "string" }],
+  "analysis1H": { "mainTrend": "", "marketStructure": "", "importantLevels": "", "technicalObservations": "" },
+  "analysis15M": { "marketStructure": "", "liquidity": "", "bosChochMss": "", "fvgOrderBlocks": "", "importantLevels": "" },
+  "analysis5M": { "entryConfirmation": "", "candlestickConfirmation": "", "entryZone": "", "setupValidity": "" },
+  "tradingPlan": { "entryZone": "", "entryPrice": null, "stopLoss": null, "takeProfit1": null, "takeProfit2": null, "takeProfit3": null, "entryTimeframe": "5M", "invalidationLevel": "", "invalidationPrice": null, "plannedVsCurrentNote": "" },
+  "scores": { "priceAction": 7, "marketStructure": 7, "volume": null, "candlestickConfirmation": 7, "multiTimeframeAlignment": 7, "fundamentalContext": null, "explanations": { "priceAction": "", "marketStructure": "", "volume": "", "candlestickConfirmation": "", "multiTimeframeAlignment": "", "fundamentalContext": "" } },
+  "fundamentalContext": { "relevantEvents": "", "newsImpact": "", "usdContext": "", "riskConditions": "" },
+  "setupInvalidation": "",
+  "detailedExplanation": { "decisionReason": "", "supportingConfirmations": "", "timeframeAlignment": "", "invalidationConditions": "", "priceProximityCheck": "" }
+}`;
+
+async function inspectSingleChartWithCandidates(params: {
+  chart: { timeframe: TimeframeSlot; mimeType: string; dataUrl: string };
+  candidates: Array<{ modelId: string; displayName: string; timeoutMs: number }>;
+}): Promise<{ timeframe: TimeframeSlot; modelId: string; summary: string }> {
+  const prompt = `Inspect this single ${params.chart.timeframe} trading chart screenshot.
+Verify whether it is a financial candlestick/bar chart with readable price numbers on the right axis.
+Extract:
+1) Trend/direction, swing highs/lows, key S/R or liquidity/FVG/OB levels visible on the price axis.
+2) Exact latest price value readable on the right axis (number) and recent candle action (e.g., engulfing, sweep, rejection).
+3) Any visible symbol name or indicators.
+Keep the answer factual and concise (under 110 words).`;
+
+  const errors: string[] = [];
+  for (const candidate of params.candidates) {
+    const isMoondream = candidate.modelId === '@cf/moondream/moondream3.1-9B-A2B';
+    try {
+      const summary = await runCloudflareModelText({
+        modelId: candidate.modelId,
+        messages: [
+          {
+            role: 'user',
+            content: [
+              { type: 'text', text: prompt },
+              { type: 'image_url', image_url: { url: params.chart.dataUrl } },
+            ],
+          },
+        ],
+        temperature: 0.1,
+        maxTokens: 280,
+        timeoutMs: candidate.timeoutMs,
+        disableThinking: true,
+        preferStream: !isMoondream,
+        ...(isMoondream
+          ? { moondreamImageDataUrl: params.chart.dataUrl, moondreamPrompt: prompt }
+          : {}),
+      });
+      if (summary.trim()) {
+        return { timeframe: params.chart.timeframe, modelId: candidate.modelId, summary: summary.trim() };
+      }
+    } catch (err) {
+      errors.push(`${candidate.displayName}: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+  throw new Error(`${params.chart.timeframe} vision failed (${errors.join(' | ')})`);
+}
+
+async function analyzeChartsViaSingleImageMapReduce(params: {
+  charts: Array<{ timeframe: TimeframeSlot; mimeType: string; dataUrl: string }>;
+  systemInstruction: string;
+  userPrompt: string;
+}): Promise<{ parsedRaw: Record<string, unknown>; modelId: string; moondreamScoutNote: string }> {
+  const chart1H = params.charts.find((c) => c.timeframe === '1H');
+  const chart15M = params.charts.find((c) => c.timeframe === '15M');
+  const chart5M = params.charts.find((c) => c.timeframe === '5M');
+
+  const slotTasks: Array<Promise<{ timeframe: TimeframeSlot; modelId: string; summary: string }>> = [];
+
+  if (chart1H) {
+    slotTasks.push(
+      inspectSingleChartWithCandidates({
+        chart: chart1H,
+        candidates: [
+          { modelId: '@cf/google/gemma-4-26b-a4b-it', displayName: 'Gemma 4 26B Vision', timeoutMs: 13_000 },
+          { modelId: '@cf/meta/llama-4-scout-17b-16e-instruct', displayName: 'Llama 4 Scout 17B Vision', timeoutMs: 12_000 },
+          { modelId: '@cf/moondream/moondream3.1-9B-A2B', displayName: 'Moondream 3.1 Vision', timeoutMs: 9_000 },
+        ],
+      })
+    );
+  }
+  if (chart15M) {
+    slotTasks.push(
+      inspectSingleChartWithCandidates({
+        chart: chart15M,
+        candidates: [
+          { modelId: '@cf/qwen/qwen3.8-27b', displayName: 'Qwen 3.8 27B Vision', timeoutMs: 13_000 },
+          { modelId: '@cf/meta/llama-4-scout-17b-16e-instruct', displayName: 'Llama 4 Scout 17B Vision', timeoutMs: 12_000 },
+          { modelId: '@cf/moondream/moondream3.1-9B-A2B', displayName: 'Moondream 3.1 Vision', timeoutMs: 9_000 },
+        ],
+      })
+    );
+  }
+  if (chart5M) {
+    slotTasks.push(
+      inspectSingleChartWithCandidates({
+        chart: chart5M,
+        candidates: [
+          { modelId: '@cf/meta/llama-4-scout-17b-16e-instruct', displayName: 'Llama 4 Scout 17B Vision', timeoutMs: 12_000 },
+          { modelId: '@cf/moondream/moondream3.1-9B-A2B', displayName: 'Moondream 3.1 Vision', timeoutMs: 9_000 },
+          { modelId: '@cf/google/gemma-4-26b-a4b-it', displayName: 'Gemma 4 26B Vision', timeoutMs: 13_000 },
+        ],
+      })
+    );
+  }
+
+  const settled = await Promise.allSettled(slotTasks);
+  const readings: Array<{ timeframe: TimeframeSlot; modelId: string; summary: string }> = [];
+  const slotErrors: string[] = [];
+  for (const item of settled) {
+    if (item.status === 'fulfilled') {
+      readings.push(item.value);
+    } else {
+      slotErrors.push(item.reason instanceof Error ? item.reason.message : String(item.reason));
+    }
+  }
+
+  if (readings.length === 0) {
+    throw new Error(slotErrors.join(' | '));
+  }
+
+  const visualFindingsText = readings
+    .map((r) => `=== ${r.timeframe} Chart Visual Extraction (${r.modelId}) ===\n${r.summary}`)
+    .join('\n\n');
+
+  const synthModels = [
+    '@cf/meta/llama-3.3-70b-instruct-fp8-fast',
+    '@cf/zai-org/glm-4.7-flash',
+    '@cf/qwen/qwen2.5-coder-32b-instruct',
+  ];
+
+  let lastSynthErr = '';
+  for (const synthModel of synthModels) {
+    try {
+      const rawJson = await runCloudflareModelText({
+        modelId: synthModel,
+        messages: [
+          { role: 'system', content: params.systemInstruction },
+          {
+            role: 'user',
+            content: `${params.userPrompt}
+
+Verified Single-Chart Visual Extractions from Cloudflare Vision Specialists:
+${visualFindingsText}
+
+Synthesize all extracted price levels, candle structure, and confirmations into ONLY a single valid JSON object (no markdown fences) matching:
+${REPORT_JSON_SHAPE_GUIDE}`,
+          },
+        ],
+        temperature: 0.15,
+        maxTokens: 1400,
+        timeoutMs: 14_000,
+        preferStream: true,
+      });
+      const parsedRaw = extractJsonObjectFromModelText(rawJson);
+      const reading5m = readings.find((r) => r.timeframe === '5M');
+      return {
+        parsedRaw,
+        modelId: `${readings[0].modelId} + ${synthModel}`,
+        moondreamScoutNote: reading5m?.modelId.includes('moondream') ? reading5m.summary : '',
+      };
+    } catch (err) {
+      lastSynthErr = `${synthModel}: ${err instanceof Error ? err.message : String(err)}`;
+    }
+  }
+
+  throw new Error(`Synthesis failed after visual scan (${lastSynthErr})`);
 }
 
 export async function analyzeChartsWithCloudflareVision(params: {
@@ -476,24 +784,18 @@ export async function analyzeChartsWithCloudflareVision(params: {
     type: 'text',
     text: `${params.userPrompt}
 
-Return ONLY a single valid JSON object (no markdown fences) matching:
-{
-  "finalDecision": "BUY" | "SELL" | "NO TRADE",
-  "marketDirection": "string",
-  "chartInspections": [{ "timeframeSlot": "1H" | "15M" | "5M", "isFinancialChart": true, "detectedSymbol": "XAUUSD", "isXauusdOrGold": true, "detectedTimeframe": "1H", "matchesSelectedSlot": true, "isReadable": true, "priceAxisVisible": true, "timeAxisVisible": true, "visibleIndicators": [], "appearsIncompleteOrStale": false, "extractedCurrentPrice": null, "notes": "string" }],
-  "analysis1H": { "mainTrend": "", "marketStructure": "", "importantLevels": "", "technicalObservations": "" },
-  "analysis15M": { "marketStructure": "", "liquidity": "", "bosChochMss": "", "fvgOrderBlocks": "", "importantLevels": "" },
-  "analysis5M": { "entryConfirmation": "", "candlestickConfirmation": "", "entryZone": "", "setupValidity": "" },
-  "tradingPlan": { "entryZone": "", "entryPrice": null, "stopLoss": null, "takeProfit1": null, "takeProfit2": null, "takeProfit3": null, "entryTimeframe": "5M", "invalidationLevel": "", "invalidationPrice": null, "plannedVsCurrentNote": "" },
-  "scores": { "priceAction": 7, "marketStructure": 7, "volume": null, "candlestickConfirmation": 7, "multiTimeframeAlignment": 7, "fundamentalContext": null, "explanations": { "priceAction": "", "marketStructure": "", "volume": "", "candlestickConfirmation": "", "multiTimeframeAlignment": "", "fundamentalContext": "" } },
-  "fundamentalContext": { "relevantEvents": "", "newsImpact": "", "usdContext": "", "riskConditions": "" },
-  "setupInvalidation": "",
-  "detailedExplanation": { "decisionReason": "", "supportingConfirmations": "", "timeframeAlignment": "", "invalidationConditions": "", "priceProximityCheck": "" }
-}`,
+Keep all JSON text values concise (1-2 crisp sentences each). Return ONLY a single valid JSON object (no markdown fences) matching:
+${REPORT_JSON_SHAPE_GUIDE}`,
   });
 
+  // Tier 1: Fast combined multi-chart Vision (try at most 2 models cleanly with thinking disabled & streaming)
+  const fastCombinedSpecs = [
+    CLOUDFLARE_VISION_CASCADE.find((m) => m.modelId === '@cf/google/gemma-4-26b-a4b-it'),
+    CLOUDFLARE_VISION_CASCADE.find((m) => m.modelId === '@cf/meta/llama-4-scout-17b-16e-instruct'),
+  ].filter((spec): spec is NonNullable<typeof spec> => Boolean(spec));
+
   const modelErrors: string[] = [];
-  for (const spec of CLOUDFLARE_VISION_CASCADE) {
+  for (const spec of fastCombinedSpecs) {
     try {
       const rawText = await runCloudflareModelText({
         modelId: spec.modelId,
@@ -502,8 +804,10 @@ Return ONLY a single valid JSON object (no markdown fences) matching:
           { role: 'user', content: contentParts },
         ],
         temperature: 0.15,
-        maxTokens: 2200,
-        timeoutMs: 25_000,
+        maxTokens: 1350,
+        timeoutMs: 20_000,
+        disableThinking: true,
+        preferStream: true,
       });
       const parsedRaw = extractJsonObjectFromModelText(rawText);
       const moondreamScoutNote = chart5M
@@ -520,6 +824,21 @@ Return ONLY a single valid JSON object (no markdown fences) matching:
       modelErrors.push(`${spec.displayName}: ${errMsg}`);
       params.onModelError?.(spec.modelId, errMsg);
     }
+  }
+
+  // Tier 2: Parallel Single-Image Map-Reduce (1 image per specialist + Llama 3.3 70B synthesis)
+  try {
+    const mapReduceResult = await analyzeChartsViaSingleImageMapReduce({
+      charts: params.charts,
+      systemInstruction: params.systemInstruction,
+      userPrompt: params.userPrompt,
+    });
+    params.onModelSuccess?.(mapReduceResult.modelId);
+    return mapReduceResult;
+  } catch (mapErr) {
+    const mapErrMsg = mapErr instanceof Error ? mapErr.message : String(mapErr);
+    modelErrors.push(`Per-Chart Vision Map-Reduce: ${mapErrMsg}`);
+    params.onModelError?.('cloudflare-vision-mapreduce', mapErrMsg);
   }
 
   throw new Error(

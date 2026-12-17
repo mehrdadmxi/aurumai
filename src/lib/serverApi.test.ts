@@ -1803,3 +1803,449 @@ test('/api/analyze surfaces Cloudflare error cleanly (not Gemini auth) if free m
   }
 });
 
+test('syncRuntimeEnv ignores empty/placeholder process.env shadowing, recognizes GOOGLE_API_KEY alias, and reports geminiStatusReason', async () => {
+  const envKeys = [
+    'GEMINI_API_KEY',
+    'GEMINI_API_KEYS',
+    'GOOGLE_API_KEY',
+    'GOOGLE_GEMINI_API_KEY',
+    'GEMINI_KEY',
+  ] as const;
+  const savedEnv = Object.fromEntries(envKeys.map((k) => [k, process.env[k]]));
+  const { clearRuntimeEnvForTests, getEnvVar, syncRuntimeEnv } = await import('../../server/env.ts');
+  const { clearGeminiCooldownsForTests, getGeminiApiKeys, getGeminiPoolMaskedSummary, markGeminiKeyAuthBlocked } =
+    await import('../../server/geminiPool.ts');
+
+  try {
+    for (const k of envKeys) delete process.env[k];
+    clearRuntimeEnvForTests();
+    clearGeminiCooldownsForTests();
+
+    // Missing env -> statusReason: missing_env
+    await withServer(async (baseUrl) => {
+      const res = await fetch(`${baseUrl}/api/analyze/gpt-status`);
+      const json = (await res.json()) as {
+        geminiConfigured: boolean;
+        geminiHealthyKeys: number;
+        geminiStatusReason: string;
+      };
+      assert.equal(json.geminiConfigured, false);
+      assert.equal(json.geminiHealthyKeys, 0);
+      assert.equal(json.geminiStatusReason, 'missing_env');
+    });
+
+    // Empty / placeholder process.env must NOT shadow runtimeEnv synced from Cloudflare Pages context.env
+    process.env.GEMINI_API_KEY = 'MY_GEMINI_API_KEY';
+    process.env.GOOGLE_API_KEY = '  ';
+    syncRuntimeEnv({
+      GEMINI_API_KEY: 'AIzaRuntimeKeyFromPagesContext1234',
+      GOOGLE_API_KEY: 'AIzaGoogleAliasFromContext5678',
+    });
+
+    assert.equal(getEnvVar('GEMINI_API_KEY'), 'AIzaRuntimeKeyFromPagesContext1234');
+    assert.equal(getEnvVar('GOOGLE_API_KEY'), 'AIzaGoogleAliasFromContext5678');
+    assert.deepEqual(getGeminiApiKeys(), [
+      'AIzaRuntimeKeyFromPagesContext1234',
+      'AIzaGoogleAliasFromContext5678',
+    ]);
+    assert.equal(getGeminiPoolMaskedSummary().statusReason, 'ready');
+    assert.equal(getGeminiPoolMaskedSummary().healthyKeys, 2);
+
+    // Auth-blocking all keys sets statusReason === 'auth_blocked'
+    markGeminiKeyAuthBlocked('AIzaRuntimeKeyFromPagesContext1234', 'auth');
+    markGeminiKeyAuthBlocked('AIzaGoogleAliasFromContext5678', 'auth');
+    await withServer(async (baseUrl) => {
+      const res = await fetch(`${baseUrl}/api/analyze/gpt-status`);
+      const json = (await res.json()) as {
+        geminiConfigured: boolean;
+        geminiHealthyKeys: number;
+        geminiStatusReason: string;
+      };
+      assert.equal(json.geminiConfigured, true);
+      assert.equal(json.geminiHealthyKeys, 0);
+      assert.equal(json.geminiStatusReason, 'auth_blocked');
+    });
+  } finally {
+    clearRuntimeEnvForTests();
+    clearGeminiCooldownsForTests();
+    for (const k of envKeys) {
+      if (savedEnv[k] === undefined) delete process.env[k];
+      else process.env[k] = savedEnv[k];
+    }
+  }
+});
+
+test('/api/analyze cascades from Gemini 404 model-not-found to gemini-2.5-flash without auth-blocking the key', async () => {
+  const envKeys = [
+    'GEMINI_API_KEY',
+    'GEMINI_API_KEYS',
+    'OPENAI_API_KEY',
+    'CLOUDFLARE_ACCOUNT_ID',
+    'CLOUDFLARE_API_TOKEN',
+  ] as const;
+  const savedEnv = Object.fromEntries(envKeys.map((k) => [k, process.env[k]]));
+  const originalFetch = globalThis.fetch;
+  const { clearGeminiCooldownsForTests, isGeminiKeyAuthBlocked } = await import(
+    '../../server/geminiPool.ts'
+  );
+  const { clearRuntimeEnvForTests } = await import('../../server/env.ts');
+
+  for (const k of envKeys) delete process.env[k];
+  clearRuntimeEnvForTests();
+  clearGeminiCooldownsForTests();
+  process.env.GEMINI_API_KEY = 'AIzaPublicKeyFallback25Flash';
+
+  const tinyPngBase64 =
+    'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO2nX4oAAAAASUVORK5CYII=';
+
+  const geminiModelsTried: string[] = [];
+
+  try {
+    await withServer(async (baseUrl) => {
+      globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+        const target =
+          typeof input === 'string'
+            ? input
+            : input instanceof URL
+              ? input.toString()
+              : input.url;
+
+        if (target.startsWith('http://127.0.0.1:')) return originalFetch(input, init);
+        if (target.startsWith('https://xaus.com/api/v1/spot')) {
+          return new Response(JSON.stringify({ spot_usd_oz: 2652.0, stale: false }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        if (target.startsWith('https://scanner.tradingview.com/')) {
+          return new Response(
+            JSON.stringify({ data: [{ s: 'OANDA:XAUUSD', d: [2652, 2645, 2660, 2640, 0.2, 5.0] }] }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
+
+        if (target.includes('generativelanguage.googleapis.com')) {
+          const match = /models\/([^:?/]+)/.exec(target);
+          const modelId = match?.[1] || '';
+          geminiModelsTried.push(modelId);
+
+          if (modelId === 'gemini-3.5-flash-lite' || modelId === 'gemini-4-hydrogen') {
+            return new Response(
+              JSON.stringify({
+                error: {
+                  code: 404,
+                  message: `models/${modelId} is not found for API version v1beta.`,
+                  status: 'NOT_FOUND',
+                },
+              }),
+              { status: 404, headers: { 'Content-Type': 'application/json' } }
+            );
+          }
+
+          if (modelId === 'gemini-2.5-flash') {
+            return new Response(
+              JSON.stringify({
+                candidates: [
+                  {
+                    content: {
+                      parts: [
+                        {
+                          text: JSON.stringify({
+                            finalDecision: 'BUY',
+                            marketDirection: 'Bullish XAUUSD',
+                            chartInspections: [
+                              {
+                                timeframeSlot: '1H',
+                                isFinancialChart: true,
+                                detectedSymbol: 'XAUUSD',
+                                isXauusdOrGold: true,
+                                detectedTimeframe: '1H',
+                                matchesSelectedSlot: true,
+                                isReadable: true,
+                                priceAxisVisible: true,
+                                timeAxisVisible: true,
+                                visibleIndicators: [],
+                                appearsIncompleteOrStale: false,
+                                extractedCurrentPrice: 2652,
+                                notes: 'Readable',
+                              },
+                            ],
+                            analysis1H: {
+                              mainTrend: 'Bullish',
+                              marketStructure: 'HH/HL',
+                              importantLevels: '2640-2670',
+                              technicalObservations: 'Bullish trend',
+                            },
+                            analysis15M: {
+                              marketStructure: 'BOS',
+                              liquidity: 'SSL swept',
+                              bosChochMss: 'BOS 2650',
+                              fvgOrderBlocks: 'FVG 2648',
+                              importantLevels: '2646 / 2668',
+                            },
+                            analysis5M: {
+                              entryConfirmation: 'Bullish engulfing',
+                              candlestickConfirmation: 'Rejection wick',
+                              entryZone: '2650-2652',
+                              setupValidity: 'Valid',
+                            },
+                            tradingPlan: {
+                              entryZone: '2650-2652',
+                              entryPrice: 2651,
+                              stopLoss: 2643,
+                              takeProfit1: 2667,
+                              takeProfit2: 2675,
+                              takeProfit3: 2683,
+                              entryTimeframe: '5M',
+                              invalidationLevel: '2642',
+                              invalidationPrice: 2642,
+                              plannedVsCurrentNote: 'Aligned',
+                            },
+                            scores: {
+                              priceAction: 8,
+                              marketStructure: 8,
+                              volume: null,
+                              candlestickConfirmation: 8,
+                              multiTimeframeAlignment: 9,
+                              fundamentalContext: null,
+                              explanations: {
+                                priceAction: 'Good',
+                                marketStructure: 'Good',
+                                volume: 'N/A',
+                                candlestickConfirmation: 'Good',
+                                multiTimeframeAlignment: 'Good',
+                                fundamentalContext: 'N/A',
+                              },
+                            },
+                            fundamentalContext: {
+                              relevantEvents: 'Unavailable',
+                              newsImpact: 'N/A',
+                              usdContext: 'Neutral',
+                              riskConditions: 'Normal',
+                            },
+                            setupInvalidation: 'Below 2643',
+                            detailedExplanation: {
+                              decisionReason: 'Bullish alignment',
+                              supportingConfirmations: 'Engulfing trigger',
+                              timeframeAlignment: 'Aligned',
+                              invalidationConditions: 'Below 2643',
+                              priceProximityCheck: 'Spot aligned',
+                            },
+                          }),
+                        },
+                      ],
+                    },
+                  },
+                ],
+              }),
+              { status: 200, headers: { 'Content-Type': 'application/json' } }
+            );
+          }
+        }
+
+        return new Response('Unavailable', { status: 503 });
+      }) as typeof fetch;
+
+      const analyzeRes = await originalFetch(`${baseUrl}/api/analyze`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-client-id': 'gemini-404-cascade-client' },
+        body: JSON.stringify({
+          language: 'en',
+          skipGptReview: true,
+          charts: [
+            { timeframe: '1H', fileName: '1h.png', mimeType: 'image/png', sizeBytes: 120, base64: tinyPngBase64 },
+            { timeframe: '15M', fileName: '15m.png', mimeType: 'image/png', sizeBytes: 120, base64: tinyPngBase64 },
+            { timeframe: '5M', fileName: '5m.png', mimeType: 'image/png', sizeBytes: 120, base64: tinyPngBase64 },
+          ],
+        }),
+      });
+      assert.equal(analyzeRes.status, 200);
+      const events = (await analyzeRes.text())
+        .split('\n')
+        .map((l) => l.trim())
+        .filter(Boolean)
+        .map((l) => JSON.parse(l) as { type: string; report?: { decision: string; visionProvider?: string } });
+
+      const completeEvt = events.find((e) => e.type === 'complete');
+      assert.ok(completeEvt?.report);
+      assert.equal(completeEvt.report.decision, 'BUY');
+      assert.equal(completeEvt.report.visionProvider, 'gemini-2.5-flash');
+      assert.deepEqual(geminiModelsTried.slice(0, 3), [
+        'gemini-3.5-flash-lite',
+        'gemini-4-hydrogen',
+        'gemini-2.5-flash',
+      ]);
+      assert.equal(
+        isGeminiKeyAuthBlocked('AIzaPublicKeyFallback25Flash'),
+        false,
+        '404 model-not-found must NOT mark key as auth-blocked'
+      );
+    });
+  } finally {
+    globalThis.fetch = originalFetch;
+    clearRuntimeEnvForTests();
+    clearGeminiCooldownsForTests();
+    for (const k of envKeys) {
+      if (savedEnv[k] === undefined) delete process.env[k];
+      else process.env[k] = savedEnv[k];
+    }
+  }
+});
+
+test('Cloudflare env.AI binding handles SSE streams, disables thinking, and recovers via Single-Image Map-Reduce when multi-image binding fails', async () => {
+  const { analyzeChartsWithCloudflareVision } = await import('../../server/cloudflareAiService.ts');
+  const { clearRuntimeEnvForTests, setAiBindingForTests } = await import('../../server/env.ts');
+
+  const encoder = new TextEncoder();
+  const makeSseStream = (chunks: string[]) =>
+    new ReadableStream<Uint8Array>({
+      start(controller) {
+        for (const c of chunks) {
+          controller.enqueue(encoder.encode(`data: ${JSON.stringify({ response: c })}\n\n`));
+        }
+        controller.enqueue(encoder.encode('data: [DONE]\n\n'));
+        controller.close();
+      },
+    });
+
+  const singleImageCalls: Array<{ model: string; imageCount: number; disableThinking?: boolean }> = [];
+
+  try {
+    setAiBindingForTests({
+      async run(model, inputs) {
+        const msgs = (inputs.messages as Array<{ content?: unknown }>) || [];
+        const userParts = Array.isArray(msgs[msgs.length - 1]?.content)
+          ? (msgs[msgs.length - 1].content as Array<{ type?: string }>)
+          : [];
+        const imageCount = userParts.filter((p) => p.type === 'image_url').length;
+        const chatTemplate = inputs.chat_template_kwargs as { enable_thinking?: boolean } | undefined;
+
+        if (imageCount > 1) {
+          // Verify thinking is disabled on thinking models during Tier 1 combined attempt
+          if (model === '@cf/google/gemma-4-26b-a4b-it') {
+            assert.equal(chatTemplate?.enable_thinking, false);
+          }
+          // Simulate combined multi-image binding timeout on Tier 1
+          throw new Error(`Cloudflare AI binding timed out (${model})`);
+        }
+
+        if (imageCount === 1) {
+          singleImageCalls.push({
+            model,
+            imageCount,
+            disableThinking: chatTemplate?.enable_thinking === false,
+          });
+          return makeSseStream([
+            'XAUUSD bullish trend, ',
+            'latest price on axis 2652.00, 15M SSL swept at 2646, 5M bullish engulfing at 2651.',
+          ]);
+        }
+
+        // Synthesis model (@cf/meta/llama-3.3-70b-instruct-fp8-fast)
+        return makeSseStream([
+          JSON.stringify({
+            finalDecision: 'BUY',
+            marketDirection: 'Bullish XAUUSD',
+            chartInspections: [
+              {
+                timeframeSlot: '1H',
+                isFinancialChart: true,
+                detectedSymbol: 'XAUUSD',
+                isXauusdOrGold: true,
+                detectedTimeframe: '1H',
+                matchesSelectedSlot: true,
+                isReadable: true,
+                priceAxisVisible: true,
+                timeAxisVisible: true,
+                visibleIndicators: [],
+                appearsIncompleteOrStale: false,
+                extractedCurrentPrice: 2652,
+                notes: 'Readable',
+              },
+            ],
+            analysis1H: {
+              mainTrend: 'Bullish',
+              marketStructure: 'HH/HL',
+              importantLevels: '2640-2670',
+              technicalObservations: 'Bullish trend',
+            },
+            analysis15M: {
+              marketStructure: 'BOS',
+              liquidity: 'SSL swept',
+              bosChochMss: 'BOS 2650',
+              fvgOrderBlocks: 'FVG 2648',
+              importantLevels: '2646 / 2668',
+            },
+            analysis5M: {
+              entryConfirmation: 'Bullish engulfing',
+              candlestickConfirmation: 'Rejection wick',
+              entryZone: '2650-2652',
+              setupValidity: 'Valid',
+            },
+            tradingPlan: {
+              entryZone: '2650-2652',
+              entryPrice: 2651,
+              stopLoss: 2643,
+              takeProfit1: 2667,
+              takeProfit2: 2675,
+              takeProfit3: 2683,
+              entryTimeframe: '5M',
+              invalidationLevel: '2642',
+              invalidationPrice: 2642,
+              plannedVsCurrentNote: 'Aligned',
+            },
+            scores: {
+              priceAction: 8,
+              marketStructure: 8,
+              volume: null,
+              candlestickConfirmation: 8,
+              multiTimeframeAlignment: 9,
+              fundamentalContext: null,
+              explanations: {
+                priceAction: 'Good',
+                marketStructure: 'Good',
+                volume: 'N/A',
+                candlestickConfirmation: 'Good',
+                multiTimeframeAlignment: 'Good',
+                fundamentalContext: 'N/A',
+              },
+            },
+            fundamentalContext: {
+              relevantEvents: 'Unavailable',
+              newsImpact: 'N/A',
+              usdContext: 'Neutral',
+              riskConditions: 'Normal',
+            },
+            setupInvalidation: 'Below 2643',
+            detailedExplanation: {
+              decisionReason: 'Bullish alignment',
+              supportingConfirmations: 'Engulfing trigger',
+              timeframeAlignment: 'Aligned',
+              invalidationConditions: 'Below 2643',
+              priceProximityCheck: 'Spot aligned',
+            },
+          }),
+        ]);
+      },
+    });
+
+    const tinyPng = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO2nX4oAAAAASUVORK5CYII=';
+    const result = await analyzeChartsWithCloudflareVision({
+      charts: [
+        { timeframe: '1H', mimeType: 'image/png', dataUrl: tinyPng },
+        { timeframe: '15M', mimeType: 'image/png', dataUrl: tinyPng },
+        { timeframe: '5M', mimeType: 'image/png', dataUrl: tinyPng },
+      ],
+      systemInstruction: 'Analyze XAUUSD charts.',
+      userPrompt: 'Provide structured XAUUSD plan.',
+    });
+
+    assert.equal(result.parsedRaw.finalDecision, 'BUY');
+    assert.equal(singleImageCalls.length, 3, 'Each slot must invoke vision with exactly 1 image in Map-Reduce fallback');
+    assert.ok(singleImageCalls.every((c) => c.imageCount === 1));
+    assert.match(result.modelId, /llama-3\.3-70b-instruct-fp8-fast/);
+  } finally {
+    clearRuntimeEnvForTests();
+  }
+});
+

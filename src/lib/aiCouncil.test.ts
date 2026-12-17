@@ -86,7 +86,7 @@ test('synthesizeAiCouncilVerdicts computes STRONG_CONFIRM, SPLIT, and OPPOSE con
 
   const strong = synthesizeAiCouncilVerdicts({
     entryDirection: 'BUY',
-    visionPrimaryModel: 'gemini-3.1-flash-lite',
+    visionPrimaryModel: 'gemini-3.5-flash-lite',
     verdicts: [
       mkVerdict('gemma4', 'APPROVE', 88, 'Watch NY open spread'),
       mkVerdict('llama70b', 'APPROVE', 85),

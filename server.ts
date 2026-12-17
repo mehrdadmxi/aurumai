@@ -666,6 +666,7 @@ export async function createExpressApp(options?: { mountVite?: boolean }) {
       geminiConfigured: geminiSummary.configured,
       geminiHealthyKeys: geminiSummary.healthyKeys,
       geminiTotalKeys: geminiSummary.totalKeys,
+      geminiStatusReason: geminiSummary.statusReason,
     });
   });
 

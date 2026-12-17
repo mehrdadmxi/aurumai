@@ -341,8 +341,11 @@ export async function runMultiTimeframeAnalysis(params: {
   }
 
   const hasGemini = getGeminiApiKeys().length > 0;
-  const geminiSummary = getGeminiPoolMaskedSummary();
-  const hasHealthyGemini = hasGemini && geminiSummary.healthyKeys > 0;
+  const hasHealthyGemini =
+    hasGemini &&
+    (['gemini-3.5-flash-lite', 'gemini-4-hydrogen', 'gemini-2.5-flash'] as const).some(
+      (m) => getGeminiPoolMaskedSummary(m).healthyKeys > 0
+    );
   const hasGpt = getGptApiKeys().length > 0;
   const hasCloudflareAi = hasCloudflareAiAccess();
 
@@ -487,7 +490,7 @@ Execution Checklist:
 
   let parsedRaw: Record<string, unknown>;
   let usedGeminiPrimary = false;
-  let primaryVisionLabel = 'gemini-3.1-flash-lite';
+  let primaryVisionLabel = 'gemini-3.5-flash-lite';
   let moondreamScoutNote = '';
   let lastTerminalProvider: 'Gemini' | 'CloudflareAI' = 'Gemini';
 
@@ -527,7 +530,7 @@ Execution Checklist:
 
     const runWithModel = (
       model: string,
-      thinkingLevel: ThinkingLevel,
+      thinkingLevel: ThinkingLevel | undefined,
       timeoutMs: number,
       extra?: { maxTotalMs?: number; maxTransientAttempts?: number }
     ) =>
@@ -538,7 +541,7 @@ Execution Checklist:
             contents: { parts: sharedParts },
             config: {
               systemInstruction: GEMINI_SYSTEM_INSTRUCTION,
-              thinkingConfig: { thinkingLevel },
+              ...(thinkingLevel ? { thinkingConfig: { thinkingLevel } } : {}),
               responseMimeType: 'application/json',
               responseSchema: ANALYSIS_RESPONSE_SCHEMA,
               ...(abortSignal ? { abortSignal } : {}),
@@ -553,30 +556,29 @@ Execution Checklist:
 
     const GEMINI_VISION_CASCADE: Array<{
       model: string;
-      thinkingLevel: ThinkingLevel;
+      thinkingLevel?: ThinkingLevel;
       timeoutMs: number;
       maxTotalMs: number;
       maxTransientAttempts: number;
     }> = [
       {
-        model: 'gemini-3.1-flash-lite',
-        thinkingLevel: ThinkingLevel.MINIMAL,
-        timeoutMs: 12_000,
-        maxTotalMs: 24_000,
-        maxTransientAttempts: 4,
-      },
-      {
         model: 'gemini-3.5-flash-lite',
         thinkingLevel: ThinkingLevel.MINIMAL,
         timeoutMs: 12_000,
-        maxTotalMs: 24_000,
-        maxTransientAttempts: 4,
+        maxTotalMs: 22_000,
+        maxTransientAttempts: 3,
       },
       {
         model: 'gemini-4-hydrogen',
         thinkingLevel: ThinkingLevel.LOW,
         timeoutMs: 14_000,
-        maxTotalMs: 20_000,
+        maxTotalMs: 22_000,
+        maxTransientAttempts: 2,
+      },
+      {
+        model: 'gemini-2.5-flash',
+        timeoutMs: 15_000,
+        maxTotalMs: 22_000,
         maxTransientAttempts: 2,
       },
     ];
@@ -611,11 +613,12 @@ Execution Checklist:
               throw modelErr;
             }
             const action = classifyGeminiRetryAction(msg);
-            if (
-              hasCloudflareAi &&
-              (action === 'rotate_auth' || getGeminiPoolMaskedSummary(spec.model).healthyKeys === 0)
-            ) {
-              // Immediately hand over to free Cloudflare Vision models instead of wasting latency on failing Gemini models
+            if (action === 'rotate_auth') {
+              if (hasCloudflareAi) break;
+              throw modelErr;
+            }
+            if (hasCloudflareAi && getGeminiPoolMaskedSummary().healthyKeys === 0) {
+              // Hand over immediately when pool has no remaining healthy keys across all cascade models
               break;
             }
           }
@@ -886,27 +889,49 @@ Evaluate XAUUSD ${finalDecision} Entry=${entryPrice ?? 'N/A'}, SL=${stopLoss ?? 
 5M: ${String(a5m.entryConfirmation || '')}
 Return ONLY valid JSON: {"stance":"APPROVE"|"CAUTION"|"REJECT","confidence":0-100,"summary":"...","keyRisk":"..."}`;
 
-      const gemRes = await executeWithGeminiKeyPool(
-        (ai, { abortSignal }) =>
-          ai.models.generateContent({
-            model: 'gemini-3.5-flash-lite',
-            contents: gemPrompt,
-            config: {
-              thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL },
-              responseMimeType: 'application/json',
-              ...(abortSignal ? { abortSignal } : {}),
-            },
-          }),
-        { modelScope: 'gemini-3.5-flash-lite', timeoutMs: 8_000, maxTotalMs: 9_000 }
-      );
+      const councilModels: Array<{ model: string; thinkingLevel?: ThinkingLevel }> = [
+        { model: 'gemini-3.5-flash-lite', thinkingLevel: ThinkingLevel.MINIMAL },
+        { model: 'gemini-4-hydrogen', thinkingLevel: ThinkingLevel.LOW },
+        { model: 'gemini-2.5-flash' },
+      ];
+      let gemRes: { text?: string } | null = null;
+      let usedCouncilModel = 'gemini-3.5-flash-lite';
+      for (const cm of councilModels) {
+        try {
+          usedCouncilModel = cm.model;
+          gemRes = await executeWithGeminiKeyPool(
+            (ai, { abortSignal }) =>
+              ai.models.generateContent({
+                model: cm.model,
+                contents: gemPrompt,
+                config: {
+                  ...(cm.thinkingLevel ? { thinkingConfig: { thinkingLevel: cm.thinkingLevel } } : {}),
+                  responseMimeType: 'application/json',
+                  ...(abortSignal ? { abortSignal } : {}),
+                },
+              }),
+            { modelScope: cm.model, timeoutMs: 8_000, maxTotalMs: 9_000 }
+          );
+          break;
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : '';
+          if (classifyGeminiRetryAction(msg) === 'rotate_auth') throw err;
+        }
+      }
+      if (!gemRes) return;
       const parsedGem = extractJsonObjectFromModelText(gemRes.text ?? '');
       const summary = String(parsedGem.summary || '').trim();
       if (summary) {
         runtimeStore.recordApiSuccess('Gemini');
         councilVerdicts.push({
           id: 'cloud-gemini',
-          modelId: 'gemini-3.5-flash-lite',
-          displayName: 'Gemini 3.5 Flash Lite',
+          modelId: usedCouncilModel,
+          displayName:
+            usedCouncilModel === 'gemini-2.5-flash'
+              ? 'Gemini 2.5 Flash'
+              : usedCouncilModel === 'gemini-4-hydrogen'
+                ? 'Gemini 4 Flash'
+                : 'Gemini 3.5 Flash Lite',
           provider: 'Gemini',
           role: 'cloud_auditor',
           roleTitleFa: 'هوش مصنوعی ابری همفکر (Gemini)',

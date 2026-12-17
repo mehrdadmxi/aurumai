@@ -594,10 +594,12 @@ export function isExperientialLabsApiKey(key?: string): boolean {
   return Boolean(key && /^xpl_/i.test(key.trim()));
 }
 
-export function parseApiKeyPool(primaryKey?: string, poolEnv?: string): string[] {
+export function parseApiKeyPool(...sources: Array<string | undefined>): string[] {
   const PLACEHOLDER_KEYS = new Set([
     'MY_GEMINI_API_KEY',
     'YOUR_GEMINI_API_KEY',
+    'GOOGLE_API_KEY',
+    'YOUR_GOOGLE_API_KEY',
     'MY_OPENAI_API_KEY',
     'YOUR_OPENAI_API_KEY',
     'OPENAI_API_KEY',
@@ -634,8 +636,11 @@ export function parseApiKeyPool(primaryKey?: string, poolEnv?: string): string[]
     }
   };
 
-  pushSplit(poolEnv);
-  pushSplit(primaryKey);
+  if (sources.length > 1) pushSplit(sources[1]);
+  if (sources.length > 0) pushSplit(sources[0]);
+  for (let i = 2; i < sources.length; i++) {
+    pushSplit(sources[i]);
+  }
 
   const seen = new Set<string>();
   const result: string[] = [];
@@ -661,9 +666,11 @@ export function classifyGeminiRetryAction(errorMessage: string): GeminiRetryActi
   }
   if (
     lower.includes('403') ||
+    lower.includes('401') ||
     lower.includes('permission_denied') ||
     lower.includes('api_key_invalid') ||
     lower.includes('api key not valid') ||
+    lower.includes('api key not found') ||
     lower.includes('invalid api key') ||
     lower.includes('expired') ||
     lower.includes('unauthenticated')
