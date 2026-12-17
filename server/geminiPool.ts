@@ -23,7 +23,11 @@ export function getGeminiApiKeys(): string[] {
     getEnvVar('GOOGLE_API_KEY'),
     getEnvVar('GOOGLE_GEMINI_API_KEY'),
     getEnvVar('GOOGLE_GENERATIVE_AI_API_KEY'),
+    getEnvVar('GOOGLE_AI_API_KEY'),
+    getEnvVar('GOOGLE_AI_STUDIO_API_KEY'),
+    getEnvVar('AI_STUDIO_API_KEY'),
     getEnvVar('GEMINI_KEY'),
+    getEnvVar('GEMINI_API'),
     getEnvVar('VITE_GEMINI_API_KEY')
   );
 }

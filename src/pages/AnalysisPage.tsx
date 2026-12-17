@@ -471,20 +471,25 @@ export function AnalysisPage({ language, onAnalysisComplete }: AnalysisPageProps
               const isHealthy = gptStatus.geminiConfigured && (gptStatus.geminiHealthyKeys ?? 0) > 0;
               const reason = gptStatus.geminiStatusReason;
               const isMissing = !gptStatus.geminiConfigured || reason === 'missing_env';
+              const hasCfBackup = Boolean(gptStatus.cloudflareAiConfigured);
               const badgeClass = isHealthy
                 ? 'border-emerald-500/35 bg-emerald-950/35 text-emerald-300'
-                : isMissing
+                : isMissing && !hasCfBackup
                   ? 'border-rose-500/35 bg-rose-950/35 text-rose-300'
-                  : 'border-amber-500/35 bg-amber-950/35 text-amber-300';
+                  : 'border-amber-500/35 bg-amber-950/25 text-amber-300';
 
               const label = isHealthy
                 ? language === 'fa'
                   ? `Gemini Vision فعال (${gptStatus.geminiHealthyKeys}/${gptStatus.geminiTotalKeys})`
                   : `Gemini Vision Ready (${gptStatus.geminiHealthyKeys}/${gptStatus.geminiTotalKeys})`
                 : isMissing
-                  ? language === 'fa'
-                    ? 'Gemini: کلید در سرور یافت نشد (یا نیاز به Redeploy)'
-                    : 'Gemini: Key missing in env (or needs Redeploy)'
+                  ? hasCfBackup
+                    ? language === 'fa'
+                      ? 'Gemini تنظیم نشده (تحلیل با Cloudflare فعال)'
+                      : 'Gemini unset on server (Cloudflare Vision active)'
+                    : language === 'fa'
+                      ? 'Gemini: کلید در سرور یافت نشد (یا نیاز به Redeploy)'
+                      : 'Gemini: Key missing in env (or needs Redeploy)'
                   : reason === 'auth_blocked'
                     ? language === 'fa'
                       ? 'Gemini: خطای احراز هویت کلید (جایگزینی خودکار Cloudflare فعال)'
@@ -493,8 +498,19 @@ export function AnalysisPage({ language, onAnalysisComplete }: AnalysisPageProps
                       ? 'Gemini: سهمیه/محدودیت موقت (جایگزینی خودکار Cloudflare فعال)'
                       : 'Gemini: Quota/cooldown (Cloudflare fallback active)';
 
+              const tooltip = isHealthy
+                ? undefined
+                : isMissing
+                  ? language === 'fa'
+                    ? 'برای فعال‌سازی Gemini روی Cloudflare Pages، متغیر GEMINI_API_KEY را در Settings > Variables and Secrets (Production و Preview) ثبت کرده و Redeploy کنید.'
+                    : 'Set GEMINI_API_KEY under Cloudflare Pages Settings > Variables and Secrets (Production & Preview) and Redeploy.'
+                  : undefined;
+
               return (
-                <span className={`text-[11px] font-medium px-2.5 py-0.5 rounded-md border ${badgeClass}`}>
+                <span
+                  title={tooltip}
+                  className={`text-[11px] font-medium px-2.5 py-0.5 rounded-md border ${badgeClass}`}
+                >
                   {label}
                 </span>
               );

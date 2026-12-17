@@ -10,7 +10,12 @@ import type { AdminOverviewPayload, Language } from '../../src/types.ts';
 import { getApifyStatus, runApifySupplementarySync } from '../../server/apifyService.ts';
 import { runLiveApiDiagnostics } from '../../server/apiDiagnostics.ts';
 import { runtimeStore } from '../../server/config.ts';
-import { getEnvVar, syncRuntimeEnv } from '../../server/env.ts';
+import {
+  captureRequestEnvSnapshot,
+  getEnvVar,
+  runWithCapturedEnv,
+  runWithRequestEnv,
+} from '../../server/env.ts';
 import { runMultiTimeframeAnalysis, type UploadedChartInput } from '../../server/geminiAnalysis.ts';
 import { getGeminiPoolMaskedSummary } from '../../server/geminiPool.ts';
 import { fetchGoldReferencePrice, getSessionGoldTicks } from '../../server/goldApi.ts';
@@ -159,11 +164,10 @@ function resolveClientKey(request: Request): string {
 
 export async function handleApiRequest(context: PagesContext): Promise<Response> {
   const { request, env } = context;
-  syncRuntimeEnv(env);
-
-  const url = new URL(request.url);
-  const path = url.pathname;
-  const method = request.method.toUpperCase();
+  return runWithRequestEnv(env, async () => {
+    const url = new URL(request.url);
+    const path = url.pathname;
+    const method = request.method.toUpperCase();
 
   try {
     if (method === 'GET' && path === '/api/health') {
@@ -244,65 +248,76 @@ export async function handleApiRequest(context: PagesContext): Promise<Response>
       const charts = body?.charts || [];
       const skipGptReview = Boolean(body?.skipGptReview);
 
-      const { readable, writable } = new TransformStream<Uint8Array, Uint8Array>();
-      const writer = writable.getWriter();
+      const envSnapshot = captureRequestEnvSnapshot();
       const encoder = new TextEncoder();
       let streamClosed = false;
+      let heartbeat: ReturnType<typeof setInterval> | undefined;
 
-      const writeLine = async (line: string) => {
-        if (streamClosed) return;
-        try {
-          await writer.write(encoder.encode(line));
-        } catch {
-          streamClosed = true;
-        }
-      };
+      const readable = new ReadableStream<Uint8Array>({
+        start(controller) {
+          const writeLine = (line: string) => {
+            if (streamClosed) return;
+            try {
+              controller.enqueue(encoder.encode(line));
+            } catch {
+              streamClosed = true;
+            }
+          };
 
-      const runAnalysisTask = (async () => {
-        const heartbeat = setInterval(() => {
-          void writeLine('\n');
-        }, 5000);
-        try {
-          const report = await runMultiTimeframeAnalysis({
-            charts,
-            language,
-            skipGptReview,
-            callbacks: {
-              onStage: (stage, totalStages, stageKey, message) => {
-                void writeLine(
-                  `${JSON.stringify({
-                    type: 'stage',
-                    stage,
-                    totalStages,
-                    stageKey,
-                    message,
-                  })}\n`
-                );
-              },
-            },
+          heartbeat = setInterval(() => {
+            writeLine('\n');
+          }, 5000);
+
+          void runWithCapturedEnv(envSnapshot, async () => {
+            try {
+              const report = await runMultiTimeframeAnalysis({
+                charts,
+                language,
+                skipGptReview,
+                callbacks: {
+                  onStage: (stage, totalStages, stageKey, message) => {
+                    writeLine(
+                      `${JSON.stringify({
+                        type: 'stage',
+                        stage,
+                        totalStages,
+                        stageKey,
+                        message,
+                      })}\n`
+                    );
+                  },
+                },
+              });
+
+              runtimeStore.incrementClientUsage(clientKey);
+              writeLine(`${JSON.stringify({ type: 'complete', report })}\n`);
+            } catch (err) {
+              const errObj = err as { message?: string; code?: string };
+              writeLine(
+                `${JSON.stringify({
+                  type: 'error',
+                  error: errObj?.message || 'Unexpected error during AI analysis.',
+                  errorCode: errObj?.code || 'ANALYSIS_FAILED',
+                })}\n`
+              );
+            } finally {
+              if (heartbeat) clearInterval(heartbeat);
+              if (!streamClosed) {
+                streamClosed = true;
+                try {
+                  controller.close();
+                } catch {
+                  // Stream already closed/cancelled
+                }
+              }
+            }
           });
-
-          runtimeStore.incrementClientUsage(clientKey);
-          await writeLine(`${JSON.stringify({ type: 'complete', report })}\n`);
-        } catch (err) {
-          const errObj = err as { message?: string; code?: string };
-          await writeLine(
-            `${JSON.stringify({
-              type: 'error',
-              error: errObj?.message || 'Unexpected error during AI analysis.',
-              errorCode: errObj?.code || 'ANALYSIS_FAILED',
-            })}\n`
-          );
-        } finally {
-          clearInterval(heartbeat);
-          if (!streamClosed) {
-            streamClosed = true;
-            await writer.close().catch(() => undefined);
-          }
-        }
-      })();
-
-      context.waitUntil(runAnalysisTask);
+        },
+        cancel() {
+          streamClosed = true;
+          if (heartbeat) clearInterval(heartbeat);
+        },
+      });
 
       return withSecurityHeaders(
         new Response(readable, {
@@ -575,6 +590,7 @@ export async function handleApiRequest(context: PagesContext): Promise<Response>
       500
     );
   }
+  });
 }
 
 export async function onRequest(context: PagesContext): Promise<Response> {

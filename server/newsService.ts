@@ -21,8 +21,6 @@ let cachedNews: NewsFeedState | null = null;
 let lastNewsFetchMs = 0;
 const NEWS_CACHE_MS = 15 * 60 * 1000;
 const translationCache = new Map<string, { headlineFa: string; summaryFa?: string }>();
-let inFlightTranslation: Promise<NewsItem[]> | null = null;
-let inFlightNewsFetch: Promise<NewsFeedState> | null = null;
 let translationCooldownUntil = 0;
 
 export const GOLD_NEWS_KEYWORDS = [
@@ -97,8 +95,6 @@ export function clearNewsCacheForTests(): void {
   cachedNews = null;
   lastNewsFetchMs = 0;
   translationCooldownUntil = 0;
-  inFlightTranslation = null;
-  inFlightNewsFetch = null;
   translationCache.clear();
 }
 
@@ -292,23 +288,7 @@ async function translateNewsItemsToPersian(items: NewsItem[]): Promise<NewsItem[
     return merged;
   }
 
-  if (inFlightTranslation) {
-    try {
-      const done = await inFlightTranslation;
-      const doneMap = new Map(done.map((d) => [d.id, d]));
-      return merged.map((m) => {
-        const hit = doneMap.get(m.id);
-        return hit?.headlineFa
-          ? { ...m, headlineFa: hit.headlineFa, summaryFa: hit.summaryFa ?? m.summaryFa }
-          : m;
-      });
-    } catch {
-      return merged;
-    }
-  }
-
-  inFlightTranslation = (async () => {
-    try {
+  try {
       let remaining = [...pendingItems];
 
       if (canTryGemini && remaining.length > 0) {
@@ -426,16 +406,11 @@ async function translateNewsItemsToPersian(items: NewsItem[]): Promise<NewsItem[
           // Optional fast fallback
         }
       }
-    } catch {
-      console.info('News Persian translation deferred; showing English headlines.');
-    } finally {
-      inFlightTranslation = null;
-    }
+  } catch {
+    console.info('News Persian translation deferred; showing English headlines.');
+  }
 
-    return merged;
-  })();
-
-  return inFlightTranslation;
+  return merged;
 }
 
 interface LiveRssSource {
@@ -936,17 +911,6 @@ export async function fetchMacroGoldNews(
     return cachedNews;
   }
 
-  if (inFlightNewsFetch && !forceRefresh) {
-    const shared = await inFlightNewsFetch;
-    if (language === 'fa' && shared.items.some((item) => !item.headlineFa)) {
-      return {
-        ...shared,
-        items: await translateNewsItemsToPersian(shared.items),
-      };
-    }
-    return shared;
-  }
-
   lastNewsFetchMs = now;
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 10000);
@@ -963,87 +927,56 @@ export async function fetchMacroGoldNews(
             ? 'NewsData.io'
             : 'NewsAPI';
 
-  const runFetch = async (): Promise<NewsFeedState> => {
-    try {
-      const rssSources = getConfiguredRssSources();
-      const tasks: Array<Promise<{ label: string; items: NewsItem[]; isPrimaryApi?: boolean }>> = [];
+  try {
+    const rssSources = getConfiguredRssSources();
+    const tasks: Array<Promise<{ label: string; items: NewsItem[]; isPrimaryApi?: boolean }>> = [];
 
-      if (marketauxKeys.length > 0) {
-        tasks.push(
-          fetchMarketauxNewsItems(marketauxKeys, controller.signal).then((items) => ({
-            label: 'Marketaux',
-            items,
-            isPrimaryApi: true,
-          }))
-        );
-      }
+    if (marketauxKeys.length > 0) {
+      tasks.push(
+        fetchMarketauxNewsItems(marketauxKeys, controller.signal).then((items) => ({
+          label: 'Marketaux',
+          items,
+          isPrimaryApi: true,
+        }))
+      );
+    }
 
-      if (apiKey) {
-        tasks.push(
-          fetchSecondaryKeyedNewsItems(apiKey, controller.signal).then((res) => ({
-            ...res,
-            isPrimaryApi: true,
-          }))
-        );
-      }
+    if (apiKey) {
+      tasks.push(
+        fetchSecondaryKeyedNewsItems(apiKey, controller.signal).then((res) => ({
+          ...res,
+          isPrimaryApi: true,
+        }))
+      );
+    }
 
-      for (const source of rssSources) {
-        tasks.push(fetchRssSourceItems(source, controller.signal));
-      }
+    for (const source of rssSources) {
+      tasks.push(fetchRssSourceItems(source, controller.signal));
+    }
 
-      const settled = await Promise.allSettled(tasks);
-      const collectedItems: NewsItem[] = [];
-      const activeProviders = new Set<string>();
-      const errors: string[] = [];
+    const settled = await Promise.allSettled(tasks);
+    const collectedItems: NewsItem[] = [];
+    const activeProviders = new Set<string>();
+    const errors: string[] = [];
 
-      for (const result of settled) {
-        if (result.status === 'fulfilled') {
-          if (result.value.items.length > 0) {
-            activeProviders.add(result.value.label);
-            collectedItems.push(...result.value.items);
-          }
-        } else {
-          const msg =
-            result.reason instanceof Error
-              ? result.reason.message
-              : String(result.reason || 'Feed request failed.');
-          errors.push(msg);
+    for (const result of settled) {
+      if (result.status === 'fulfilled') {
+        if (result.value.items.length > 0) {
+          activeProviders.add(result.value.label);
+          collectedItems.push(...result.value.items);
         }
+      } else {
+        const msg =
+          result.reason instanceof Error
+            ? result.reason.message
+            : String(result.reason || 'Feed request failed.');
+        errors.push(msg);
       }
+    }
 
-      let items = mergeAndRankNewsItems(collectedItems, 12, 14);
-      if (items.length === 0) {
-        const msg = errors[0] || 'All configured news APIs and RSS feeds returned no articles.';
-        runtimeStore.recordApiError('NewsAPI', msg, 'error');
-        return {
-          providerConfigured: hasAnyNewsKey,
-          providerName: fallbackLabel,
-          status: 'error',
-          lastFetchedAt: cachedNews?.lastFetchedAt || null,
-          error: msg,
-          items: cachedNews?.items || [],
-        };
-      }
-
-      if (language === 'fa') {
-        items = await translateNewsItemsToPersian(items);
-      }
-
-      const resolvedProvider = Array.from(activeProviders).join(' + ') || fallbackLabel;
-      runtimeStore.recordApiSuccess('NewsAPI');
-
-      cachedNews = {
-        providerConfigured: true,
-        providerName: resolvedProvider,
-        status: 'connected',
-        lastFetchedAt: new Date().toISOString(),
-        error: null,
-        items,
-      };
-      return cachedNews;
-    } catch (err) {
-      const msg =
-        err instanceof Error ? err.message : 'Failed to connect to external news provider.';
+    let items = mergeAndRankNewsItems(collectedItems, 12, 14);
+    if (items.length === 0) {
+      const msg = errors[0] || 'All configured news APIs and RSS feeds returned no articles.';
       runtimeStore.recordApiError('NewsAPI', msg, 'error');
       return {
         providerConfigured: hasAnyNewsKey,
@@ -1053,12 +986,37 @@ export async function fetchMacroGoldNews(
         error: msg,
         items: cachedNews?.items || [],
       };
-    } finally {
-      clearTimeout(timeout);
-      inFlightNewsFetch = null;
     }
-  };
 
-  inFlightNewsFetch = runFetch();
-  return inFlightNewsFetch;
+    if (language === 'fa') {
+      items = await translateNewsItemsToPersian(items);
+    }
+
+    const resolvedProvider = Array.from(activeProviders).join(' + ') || fallbackLabel;
+    runtimeStore.recordApiSuccess('NewsAPI');
+
+    cachedNews = {
+      providerConfigured: true,
+      providerName: resolvedProvider,
+      status: 'connected',
+      lastFetchedAt: new Date().toISOString(),
+      error: null,
+      items,
+    };
+    return cachedNews;
+  } catch (err) {
+    const msg =
+      err instanceof Error ? err.message : 'Failed to connect to external news provider.';
+    runtimeStore.recordApiError('NewsAPI', msg, 'error');
+    return {
+      providerConfigured: hasAnyNewsKey,
+      providerName: fallbackLabel,
+      status: 'error',
+      lastFetchedAt: cachedNews?.lastFetchedAt || null,
+      error: msg,
+      items: cachedNews?.items || [],
+    };
+  } finally {
+    clearTimeout(timeout);
+  }
 }

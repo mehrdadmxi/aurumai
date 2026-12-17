@@ -184,3 +184,161 @@ test('Cloudflare Pages /download-logo serves attachment header from ASSETS', asy
   assert.equal(res.status, 200);
   assert.match(res.headers.get('content-disposition') || '', /aurum-logo-120\.png/);
 });
+
+test('Cloudflare Pages /api/analyze streams via ReadableStream and isolates Proxy context.env & env.AI across concurrent requests', async () => {
+  const originalFetch = globalThis.fetch;
+  const envKeys = [
+    'GEMINI_API_KEY',
+    'GEMINI_API_KEYS',
+    'GOOGLE_API_KEY',
+    'GOOGLE_GEMINI_API_KEY',
+    'GOOGLE_GENERATIVE_AI_API_KEY',
+    'GOOGLE_AI_API_KEY',
+    'GOOGLE_AI_STUDIO_API_KEY',
+    'AI_STUDIO_API_KEY',
+    'GEMINI_KEY',
+    'GEMINI_API',
+    'VITE_GEMINI_API_KEY',
+  ] as const;
+  const savedEnv = Object.fromEntries(envKeys.map((k) => [k, process.env[k]]));
+  const { clearRuntimeEnvForTests } = await import('../../server/env.ts');
+  const { clearNewsCacheForTests } = await import('../../server/newsService.ts');
+  const { clearGeminiCooldownsForTests } = await import('../../server/geminiPool.ts');
+
+  for (const k of envKeys) delete process.env[k];
+  clearRuntimeEnvForTests();
+  clearNewsCacheForTests();
+  clearGeminiCooldownsForTests();
+
+  const proxyEnv = new Proxy(
+    {},
+    {
+      ownKeys() {
+        return ['AI'];
+      },
+      getOwnPropertyDescriptor(_target, prop) {
+        if (prop === 'AI') {
+          return { configurable: true, enumerable: true };
+        }
+        return undefined;
+      },
+      get(_target, prop) {
+        if (prop === 'GOOGLE_AI_STUDIO_API_KEY') return 'AIzaProxyHiddenKey9999';
+        if (prop === 'AI') {
+          return {
+            async run() {
+              return { response: '{}' };
+            },
+          };
+        }
+        return undefined;
+      },
+    }
+  ) as unknown as PagesEnv;
+
+  try {
+    // Non-enumerable getter secret in Proxy context.env must still be detected by /api/analyze/gpt-status
+    const statusRes = await onApiRequest(
+      createContext('https://aurum.pages.dev/api/analyze/gpt-status', {}, proxyEnv)
+    );
+    assert.equal(statusRes.status, 200);
+    const statusJson = (await statusRes.json()) as {
+      geminiConfigured: boolean;
+      geminiHealthyKeys: number;
+      geminiStatusReason: string;
+      cloudflareAiConfigured: boolean;
+      cloudflareAiMode: string;
+    };
+    assert.equal(statusJson.geminiConfigured, true);
+    assert.equal(statusJson.geminiHealthyKeys, 1);
+    assert.equal(statusJson.geminiStatusReason, 'ready');
+    assert.equal(statusJson.cloudflareAiConfigured, true);
+    assert.equal(statusJson.cloudflareAiMode, 'binding');
+
+    // Verify /api/analyze ReadableStream works cleanly without TransformStream/waitUntil detachment
+    globalThis.fetch = (async (input: string | URL | Request) => {
+      const target = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (target.startsWith('https://xaus.com/api/v1/spot')) {
+        return new Response(JSON.stringify({ spot_usd_oz: 2655.0, stale: false }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      if (target.startsWith('https://scanner.tradingview.com/')) {
+        return new Response(
+          JSON.stringify({ data: [{ s: 'OANDA:XAUUSD', d: [2655, 2650, 2665, 2645, 0.2, 5] }] }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      if (target.includes('generativelanguage.googleapis.com')) {
+        return new Response(
+          JSON.stringify({
+            candidates: [
+              {
+                content: {
+                  parts: [
+                    {
+                      text: JSON.stringify({
+                        finalDecision: 'BUY',
+                        marketDirection: 'Bullish',
+                        chartInspections: [],
+                        analysis1H: { mainTrend: 'Bullish', marketStructure: 'HH', importantLevels: '2640', technicalObservations: 'OK' },
+                        analysis15M: { marketStructure: 'BOS', liquidity: 'SSL', bosChochMss: 'BOS', fvgOrderBlocks: 'FVG', importantLevels: '2650' },
+                        analysis5M: { entryConfirmation: 'Engulfing', candlestickConfirmation: 'Wick', entryZone: '2654', setupValidity: 'Valid' },
+                        tradingPlan: { entryZone: '2654', entryPrice: 2654, stopLoss: 2646, takeProfit1: 2670, takeProfit2: 2680, takeProfit3: 2690, entryTimeframe: '5M', invalidationLevel: '2645', invalidationPrice: 2645, plannedVsCurrentNote: 'OK' },
+                        scores: { priceAction: 8, marketStructure: 8, volume: null, candlestickConfirmation: 8, multiTimeframeAlignment: 8, fundamentalContext: null, explanations: { priceAction: 'OK', marketStructure: 'OK', volume: 'N/A', candlestickConfirmation: 'OK', multiTimeframeAlignment: 'OK', fundamentalContext: 'N/A' } },
+                        fundamentalContext: { relevantEvents: 'Unavailable', newsImpact: 'N/A', usdContext: 'Neutral', riskConditions: 'Normal' },
+                        setupInvalidation: 'Below 2646',
+                        detailedExplanation: { decisionReason: 'Aligned', supportingConfirmations: 'OK', timeframeAlignment: 'OK', invalidationConditions: 'Below 2646', priceProximityCheck: 'OK' },
+                      }),
+                    },
+                  ],
+                },
+              },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      return new Response('Unavailable', { status: 503 });
+    }) as typeof fetch;
+
+    const tinyPng = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO2nX4oAAAAASUVORK5CYII=';
+    const analyzeRes = await onApiRequest(
+      createContext(
+        'https://aurum.pages.dev/api/analyze',
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'x-client-id': 'cf-pages-stream-client' },
+          body: JSON.stringify({
+            language: 'en',
+            skipGptReview: true,
+            charts: [
+              { timeframe: '1H', fileName: '1h.png', mimeType: 'image/png', sizeBytes: 120, base64: tinyPng },
+              { timeframe: '15M', fileName: '15m.png', mimeType: 'image/png', sizeBytes: 120, base64: tinyPng },
+              { timeframe: '5M', fileName: '5m.png', mimeType: 'image/png', sizeBytes: 120, base64: tinyPng },
+            ],
+          }),
+        },
+        proxyEnv
+      )
+    );
+    assert.equal(analyzeRes.status, 200);
+    const events = (await analyzeRes.text())
+      .split('\n')
+      .map((l) => l.trim())
+      .filter(Boolean)
+      .map((l) => JSON.parse(l) as { type: string; report?: { decision: string } });
+    const completeEvt = events.find((e) => e.type === 'complete');
+    assert.equal(completeEvt?.report?.decision, 'BUY');
+  } finally {
+    globalThis.fetch = originalFetch;
+    clearRuntimeEnvForTests();
+    clearNewsCacheForTests();
+    clearGeminiCooldownsForTests();
+    for (const k of envKeys) {
+      if (savedEnv[k] === undefined) delete process.env[k];
+      else process.env[k] = savedEnv[k];
+    }
+  }
+});

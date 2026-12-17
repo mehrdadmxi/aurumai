@@ -21,7 +21,6 @@ const MIN_MANUAL_REFRESH_MS = 10_000;
 
 let cachedGoldData: GoldMarketData | null = null;
 let lastFetchAttemptMs = 0;
-let inFlightRequest: Promise<GoldMarketData> | null = null;
 const sessionTicks: GoldTickPoint[] = [];
 
 const REFERENCE_DISCLAIMER =
@@ -259,15 +258,10 @@ export async function fetchGoldReferencePrice(forceRefresh = false): Promise<Gol
     };
   }
 
-  if (inFlightRequest) {
-    return inFlightRequest;
-  }
-
   lastFetchAttemptMs = now;
-  inFlightRequest = (async () => {
-    const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), isApifyApiToken(apiKey) ? 28_000 : 8000);
-    try {
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), isApifyApiToken(apiKey) ? 28_000 : 8000);
+  try {
       if (!apiKey || isApifyApiToken(apiKey)) {
         const sourceLabel = isApifyApiToken(apiKey)
           ? 'XAUS.com + Apify + TradingView Live'
@@ -410,9 +404,5 @@ export async function fetchGoldReferencePrice(forceRefresh = false): Promise<Gol
       return buildUnavailablePayload(msg);
     } finally {
       clearTimeout(timeout);
-      inFlightRequest = null;
     }
-  })();
-
-  return inFlightRequest;
 }
