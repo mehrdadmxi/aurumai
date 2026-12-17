@@ -166,7 +166,11 @@ function isReadableStreamLike(val: unknown): val is ReadableStream<Uint8Array> {
 }
 
 function isThinkingModel(modelId: string): boolean {
-  return modelId === '@cf/google/gemma-4-26b-a4b-it' || modelId === '@cf/qwen/qwen3.8-27b';
+  return (
+    modelId === '@cf/google/gemma-4-26b-a4b-it' ||
+    modelId === '@cf/qwen/qwen3.8-27b' ||
+    modelId === '@cf/zai-org/glm-4.7-flash'
+  );
 }
 
 export function extractSseDeltaFromEventData(dataStr: string): { content: string; reasoning: string } {
@@ -176,7 +180,8 @@ export function extractSseDeltaFromEventData(dataStr: string): { content: string
     const parsed = JSON.parse(trimmed) as {
       response?: unknown;
       output_text?: unknown;
-      choices?: Array<{ delta?: { content?: unknown; reasoning_content?: unknown } }>;
+      text?: unknown;
+      choices?: Array<{ delta?: { content?: unknown; reasoning_content?: unknown; reasoning?: unknown } }>;
     };
     if (typeof parsed.response === 'string') {
       return { content: parsed.response, reasoning: '' };
@@ -184,10 +189,19 @@ export function extractSseDeltaFromEventData(dataStr: string): { content: string
     if (typeof parsed.output_text === 'string') {
       return { content: parsed.output_text, reasoning: '' };
     }
+    if (typeof parsed.text === 'string') {
+      return { content: parsed.text, reasoning: '' };
+    }
     const delta = parsed.choices?.[0]?.delta;
+    const reasoningText =
+      typeof delta?.reasoning_content === 'string'
+        ? delta.reasoning_content
+        : typeof delta?.reasoning === 'string'
+          ? delta.reasoning
+          : '';
     return {
       content: typeof delta?.content === 'string' ? delta.content : '',
-      reasoning: typeof delta?.reasoning_content === 'string' ? delta.reasoning_content : '',
+      reasoning: reasoningText,
     };
   } catch {
     return { content: '', reasoning: '' };
@@ -198,7 +212,7 @@ async function readCloudflareSseStream(
   stream: ReadableStream<Uint8Array>,
   modelId: string,
   totalTimeoutMs: number,
-  idleTimeoutMs = 15_000
+  interChunkIdleMs = 12_000
 ): Promise<string> {
   const reader = stream.getReader();
   const decoder = new TextDecoder();
@@ -220,22 +234,35 @@ async function readCloudflareSseStream(
     while (true) {
       const remainingTotal = totalTimeoutMs - (Date.now() - startedAt);
       if (remainingTotal <= 0) {
-        if (contentOut.trim()) break;
+        if (contentOut.trim() || reasoningOut.trim()) break;
         throw new Error(`Cloudflare AI stream timed out (${modelId})`);
       }
-      const stepTimeout = Math.min(idleTimeoutMs, remainingTotal);
+      // Allow the full remaining timeout for the first chunk (multimodal prefill),
+      // then enforce interChunkIdleMs once chunks have begun arriving.
+      const hasReceivedAnyChunk = Boolean(contentOut || reasoningOut);
+      const stepTimeout = hasReceivedAnyChunk
+        ? Math.min(interChunkIdleMs, remainingTotal)
+        : remainingTotal;
       let timer: ReturnType<typeof setTimeout> | undefined;
-      const readRes = await Promise.race([
-        reader.read().finally(() => {
-          if (timer) clearTimeout(timer);
-        }),
-        new Promise<never>((_, reject) => {
-          timer = setTimeout(
-            () => reject(new Error(`Cloudflare AI stream timed out (${modelId})`)),
-            stepTimeout
-          );
-        }),
-      ]);
+      let readRes: ReadableStreamReadResult<Uint8Array>;
+      try {
+        readRes = await Promise.race([
+          reader.read().finally(() => {
+            if (timer) clearTimeout(timer);
+          }),
+          new Promise<never>((_, reject) => {
+            timer = setTimeout(
+              () => reject(new Error(`Cloudflare AI stream timed out (${modelId})`)),
+              stepTimeout
+            );
+          }),
+        ]);
+      } catch (stepErr) {
+        if (contentOut.trim()) {
+          break;
+        }
+        throw stepErr;
+      }
 
       if (readRes.done) {
         buffer += decoder.decode();
@@ -307,7 +334,7 @@ async function runCloudflareModelText(params: {
           }),
         ]);
         if (isReadableStreamLike(raw)) {
-          return await readCloudflareSseStream(raw, params.modelId, timeoutMs, 14_000);
+          return await readCloudflareSseStream(raw, params.modelId, timeoutMs, 12_000);
         }
         return extractTextFromCloudflareResponse(raw);
       } finally {
@@ -668,9 +695,9 @@ async function analyzeChartsViaSingleImageMapReduce(params: {
       inspectSingleChartWithCandidates({
         chart: chart1H,
         candidates: [
-          { modelId: '@cf/google/gemma-4-26b-a4b-it', displayName: 'Gemma 4 26B Vision', timeoutMs: 13_000 },
+          { modelId: '@cf/google/gemma-4-26b-a4b-it', displayName: 'Gemma 4 26B Vision', timeoutMs: 14_000 },
           { modelId: '@cf/meta/llama-4-scout-17b-16e-instruct', displayName: 'Llama 4 Scout 17B Vision', timeoutMs: 12_000 },
-          { modelId: '@cf/moondream/moondream3.1-9B-A2B', displayName: 'Moondream 3.1 Vision', timeoutMs: 9_000 },
+          { modelId: '@cf/moondream/moondream3.1-9B-A2B', displayName: 'Moondream 3.1 Vision', timeoutMs: 10_000 },
         ],
       })
     );
@@ -680,9 +707,9 @@ async function analyzeChartsViaSingleImageMapReduce(params: {
       inspectSingleChartWithCandidates({
         chart: chart15M,
         candidates: [
-          { modelId: '@cf/qwen/qwen3.8-27b', displayName: 'Qwen 3.8 27B Vision', timeoutMs: 13_000 },
+          { modelId: '@cf/qwen/qwen3.8-27b', displayName: 'Qwen 3.8 27B Vision', timeoutMs: 14_000 },
           { modelId: '@cf/meta/llama-4-scout-17b-16e-instruct', displayName: 'Llama 4 Scout 17B Vision', timeoutMs: 12_000 },
-          { modelId: '@cf/moondream/moondream3.1-9B-A2B', displayName: 'Moondream 3.1 Vision', timeoutMs: 9_000 },
+          { modelId: '@cf/moondream/moondream3.1-9B-A2B', displayName: 'Moondream 3.1 Vision', timeoutMs: 10_000 },
         ],
       })
     );
@@ -693,8 +720,8 @@ async function analyzeChartsViaSingleImageMapReduce(params: {
         chart: chart5M,
         candidates: [
           { modelId: '@cf/meta/llama-4-scout-17b-16e-instruct', displayName: 'Llama 4 Scout 17B Vision', timeoutMs: 12_000 },
-          { modelId: '@cf/moondream/moondream3.1-9B-A2B', displayName: 'Moondream 3.1 Vision', timeoutMs: 9_000 },
-          { modelId: '@cf/google/gemma-4-26b-a4b-it', displayName: 'Gemma 4 26B Vision', timeoutMs: 13_000 },
+          { modelId: '@cf/moondream/moondream3.1-9B-A2B', displayName: 'Moondream 3.1 Vision', timeoutMs: 10_000 },
+          { modelId: '@cf/google/gemma-4-26b-a4b-it', displayName: 'Gemma 4 26B Vision', timeoutMs: 14_000 },
         ],
       })
     );
@@ -719,44 +746,51 @@ async function analyzeChartsViaSingleImageMapReduce(params: {
     .map((r) => `=== ${r.timeframe} Chart Visual Extraction (${r.modelId}) ===\n${r.summary}`)
     .join('\n\n');
 
-  const synthModels = [
-    '@cf/meta/llama-3.3-70b-instruct-fp8-fast',
-    '@cf/zai-org/glm-4.7-flash',
-    '@cf/qwen/qwen2.5-coder-32b-instruct',
+  const compactSynthSystem =
+    'You are Aurum AI, an institutional XAUUSD Smart Money Concepts analyst. Synthesize the extracted 1H, 15M, and 5M chart readings into a single valid JSON object matching the schema. Return BUY or SELL when a readable directional edge with RR >= 1.5 exists (BUY: SL < entry < TP1 <= TP2 <= TP3; SELL: SL > entry > TP1 >= TP2 >= TP3), or NO TRADE if unreadable/choppy. Keep each text field concise (1-2 sentences). Output ONLY JSON.';
+
+  const compactUserContext = params.userPrompt.slice(0, 1800);
+
+  const synthModels: Array<{ modelId: string; timeoutMs: number; preferStream: boolean }> = [
+    { modelId: '@cf/meta/llama-3.3-70b-instruct-fp8-fast', timeoutMs: 16_000, preferStream: true },
+    { modelId: '@cf/meta/llama-3.1-8b-instruct-fast', timeoutMs: 12_000, preferStream: false },
+    { modelId: '@cf/zai-org/glm-4.7-flash', timeoutMs: 14_000, preferStream: false },
+    { modelId: '@cf/qwen/qwen2.5-coder-32b-instruct', timeoutMs: 14_000, preferStream: false },
   ];
 
   let lastSynthErr = '';
-  for (const synthModel of synthModels) {
+  for (const synth of synthModels) {
     try {
       const rawJson = await runCloudflareModelText({
-        modelId: synthModel,
+        modelId: synth.modelId,
         messages: [
-          { role: 'system', content: params.systemInstruction },
+          { role: 'system', content: compactSynthSystem },
           {
             role: 'user',
-            content: `${params.userPrompt}
+            content: `${compactUserContext}
 
-Verified Single-Chart Visual Extractions from Cloudflare Vision Specialists:
+Verified Single-Chart Visual Extractions:
 ${visualFindingsText}
 
-Synthesize all extracted price levels, candle structure, and confirmations into ONLY a single valid JSON object (no markdown fences) matching:
+Return ONLY a single valid JSON object (no markdown fences) matching:
 ${REPORT_JSON_SHAPE_GUIDE}`,
           },
         ],
         temperature: 0.15,
-        maxTokens: 1400,
-        timeoutMs: 14_000,
-        preferStream: true,
+        maxTokens: 1150,
+        timeoutMs: synth.timeoutMs,
+        disableThinking: true,
+        preferStream: synth.preferStream,
       });
       const parsedRaw = extractJsonObjectFromModelText(rawJson);
       const reading5m = readings.find((r) => r.timeframe === '5M');
       return {
         parsedRaw,
-        modelId: `${readings[0].modelId} + ${synthModel}`,
+        modelId: `${readings[0].modelId} + ${synth.modelId}`,
         moondreamScoutNote: reading5m?.modelId.includes('moondream') ? reading5m.summary : '',
       };
     } catch (err) {
-      lastSynthErr = `${synthModel}: ${err instanceof Error ? err.message : String(err)}`;
+      lastSynthErr = `${synth.modelId}: ${err instanceof Error ? err.message : String(err)}`;
     }
   }
 
@@ -788,11 +822,12 @@ Keep all JSON text values concise (1-2 crisp sentences each). Return ONLY a sing
 ${REPORT_JSON_SHAPE_GUIDE}`,
   });
 
-  // Tier 1: Fast combined multi-chart Vision (try at most 2 models cleanly with thinking disabled & streaming)
-  const fastCombinedSpecs = [
-    CLOUDFLARE_VISION_CASCADE.find((m) => m.modelId === '@cf/google/gemma-4-26b-a4b-it'),
-    CLOUDFLARE_VISION_CASCADE.find((m) => m.modelId === '@cf/meta/llama-4-scout-17b-16e-instruct'),
-  ].filter((spec): spec is NonNullable<typeof spec> => Boolean(spec));
+  // Tier 1: Try the primary multi-chart Vision model once cleanly; if 3-image prefill exceeds latency budget,
+  // pivot immediately to Parallel Single-Image Map-Reduce instead of wasting extra time on sequential 3-image retries.
+  const primarySpec = CLOUDFLARE_VISION_CASCADE.find(
+    (m) => m.modelId === '@cf/google/gemma-4-26b-a4b-it'
+  );
+  const fastCombinedSpecs = primarySpec ? [primarySpec] : [];
 
   const modelErrors: string[] = [];
   for (const spec of fastCombinedSpecs) {
@@ -804,8 +839,8 @@ ${REPORT_JSON_SHAPE_GUIDE}`,
           { role: 'user', content: contentParts },
         ],
         temperature: 0.15,
-        maxTokens: 1350,
-        timeoutMs: 20_000,
+        maxTokens: 1200,
+        timeoutMs: 18_000,
         disableThinking: true,
         preferStream: true,
       });

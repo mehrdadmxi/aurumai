@@ -2249,3 +2249,77 @@ test('Cloudflare env.AI binding handles SSE streams, disables thinking, and reco
   }
 });
 
+test('Map-Reduce synthesis falls back to non-streaming Llama 3.1 8B Ultra-Fast when 70B stream times out', async () => {
+  const { analyzeChartsWithCloudflareVision } = await import('../../server/cloudflareAiService.ts');
+  const { clearRuntimeEnvForTests, setAiBindingForTests } = await import('../../server/env.ts');
+
+  const seenSynthModels: Array<{ model: string; stream?: boolean }> = [];
+
+  try {
+    setAiBindingForTests({
+      async run(model, inputs) {
+        const msgs = (inputs.messages as Array<{ content?: unknown }>) || [];
+        const userParts = Array.isArray(msgs[msgs.length - 1]?.content)
+          ? (msgs[msgs.length - 1].content as Array<{ type?: string }>)
+          : [];
+        const imageCount = userParts.filter((p) => p.type === 'image_url').length;
+
+        if (imageCount > 1) {
+          throw new Error(`Cloudflare AI stream timed out (${model})`);
+        }
+        if (imageCount === 1) {
+          return {
+            response:
+              'XAUUSD bearish 1H/15M/5M structure, latest axis price 2648.00, 15M BSL swept at 2652, 5M bearish engulfing at 2648.',
+          };
+        }
+
+        seenSynthModels.push({ model, stream: Boolean(inputs.stream) });
+        if (model === '@cf/meta/llama-3.3-70b-instruct-fp8-fast') {
+          throw new Error(`Cloudflare AI stream timed out (${model})`);
+        }
+        if (model === '@cf/meta/llama-3.1-8b-instruct-fast') {
+          assert.equal(Boolean(inputs.stream), false);
+          return {
+            response: JSON.stringify({
+              finalDecision: 'SELL',
+              marketDirection: 'Bearish XAUUSD',
+              chartInspections: [],
+              analysis1H: { mainTrend: 'Bearish', marketStructure: 'LH/LL', importantLevels: '2630-2655', technicalObservations: 'Bearish' },
+              analysis15M: { marketStructure: 'BOS', liquidity: 'BSL swept', bosChochMss: 'BOS 2647', fvgOrderBlocks: 'FVG 2649', importantLevels: '2652' },
+              analysis5M: { entryConfirmation: 'Bearish engulfing', candlestickConfirmation: 'Upper wick', entryZone: '2648-2649', setupValidity: 'Valid' },
+              tradingPlan: { entryZone: '2648', entryPrice: 2648, stopLoss: 2655, takeProfit1: 2634, takeProfit2: 2628, takeProfit3: 2620, entryTimeframe: '5M', invalidationLevel: '2655', invalidationPrice: 2655, plannedVsCurrentNote: 'Aligned' },
+              scores: { priceAction: 8, marketStructure: 8, volume: null, candlestickConfirmation: 8, multiTimeframeAlignment: 8, fundamentalContext: null, explanations: { priceAction: 'OK', marketStructure: 'OK', volume: 'N/A', candlestickConfirmation: 'OK', multiTimeframeAlignment: 'OK', fundamentalContext: 'N/A' } },
+              fundamentalContext: { relevantEvents: 'Unavailable', newsImpact: 'N/A', usdContext: 'Neutral', riskConditions: 'Normal' },
+              setupInvalidation: 'Above 2655',
+              detailedExplanation: { decisionReason: 'Bearish', supportingConfirmations: 'Engulfing', timeframeAlignment: 'Aligned', invalidationConditions: 'Above 2655', priceProximityCheck: 'OK' },
+            }),
+          };
+        }
+        throw new Error(`Unexpected synthesis model: ${model}`);
+      },
+    });
+
+    const tinyPng = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO2nX4oAAAAASUVORK5CYII=';
+    const result = await analyzeChartsWithCloudflareVision({
+      charts: [
+        { timeframe: '1H', mimeType: 'image/png', dataUrl: tinyPng },
+        { timeframe: '15M', mimeType: 'image/png', dataUrl: tinyPng },
+        { timeframe: '5M', mimeType: 'image/png', dataUrl: tinyPng },
+      ],
+      systemInstruction: 'Analyze XAUUSD charts.',
+      userPrompt: 'Provide structured XAUUSD plan.',
+    });
+
+    assert.equal(result.parsedRaw.finalDecision, 'SELL');
+    assert.deepEqual(
+      seenSynthModels.map((s) => s.model),
+      ['@cf/meta/llama-3.3-70b-instruct-fp8-fast', '@cf/meta/llama-3.1-8b-instruct-fast']
+    );
+    assert.match(result.modelId, /llama-3\.1-8b-instruct-fast/);
+  } finally {
+    clearRuntimeEnvForTests();
+  }
+});
+
+
