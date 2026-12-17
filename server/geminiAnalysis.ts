@@ -17,6 +17,7 @@ import {
 } from '../src/lib/aiCouncil.ts';
 import {
   calculateOverallTechnicalScore,
+  classifyGeminiRetryAction,
   evaluateSignalValidity,
   formatGeminiErrorMessage,
   isExplicitNonGoldSymbol,
@@ -24,15 +25,15 @@ import {
 } from '../src/lib/tradingRules.ts';
 import { runtimeStore } from './config.ts';
 import { getEnvVar } from './env.ts';
-import { executeWithGeminiKeyPool, getGeminiApiKeys } from './geminiPool.ts';
 import {
-  analyzeChartsWithGpt,
+  executeWithGeminiKeyPool,
+  getGeminiApiKeys,
+  getGeminiPoolMaskedSummary,
+} from './geminiPool.ts';
+import {
   type BackupAiProvider,
-  getExperientialLabsApiKeys,
-  getGensparkApiKeys,
   getGptApiKeys,
   getModelNameForProvider,
-  getOpenAiOnlyKeys,
   reviewAnalysisWithGpt,
 } from './openaiService.ts';
 import {
@@ -287,7 +288,7 @@ export async function runMultiTimeframeAnalysis(params: {
   callbacks: AnalyzeWorkflowCallbacks;
   skipGptReview?: boolean;
 }): Promise<AnalysisReport> {
-  const { charts, language, callbacks, skipGptReview = false } = params;
+  const { charts, language, callbacks } = params;
   const totalStages = 7;
   const randomBytes = new Uint8Array(3);
   globalThis.crypto.getRandomValues(randomBytes);
@@ -340,40 +341,43 @@ export async function runMultiTimeframeAnalysis(params: {
   }
 
   const hasGemini = getGeminiApiKeys().length > 0;
+  const geminiSummary = getGeminiPoolMaskedSummary();
+  const hasHealthyGemini = hasGemini && geminiSummary.healthyKeys > 0;
   const hasGpt = getGptApiKeys().length > 0;
   const hasCloudflareAi = hasCloudflareAiAccess();
-  if (!hasGemini && !hasGpt && !hasCloudflareAi) {
+
+  if (!hasGemini && !hasCloudflareAi) {
     runtimeStore.recordApiError(
       'Gemini',
-      'GEMINI_API_KEY / GEMINI_API_KEYS is not configured in environment secrets.',
+      'No AI Vision provider configured (missing GEMINI_API_KEY and Cloudflare Workers AI).',
       'disconnected'
     );
     throw Object.assign(
       new Error(
-        'AI Vision service is not configured (missing GEMINI_API_KEY, OPENAI_API_KEY, GENSPARK_API_KEY, EXPERIENTIALLABS_API_KEY, or Cloudflare Workers AI).'
+        'AI Vision service is not configured (missing GEMINI_API_KEY or Cloudflare Workers AI).'
       ),
       { code: 'GEMINI_NOT_CONFIGURED' }
     );
   }
 
-  // STAGE 2 & 3 & 4: Prepare multi-timeframe context & check GoldAPI + Apify + News
+  // STAGE 2: Read 1H directional context
   callbacks.onStage(
     2,
     totalStages,
     'reading_1h',
     language === 'fa'
-      ? 'در حال بررسی ساختار تایم‌فریم 1H و همگام‌سازی داده‌ها...'
-      : 'Preparing 1H directional context and market references...'
+      ? 'در حال بررسی ساختار تایم‌فریم 1H و جهت اصلی بازار...'
+      : 'Reading 1H chart and establishing macro directional context...'
   );
 
-  // STAGE 5 (and parallel prep): Check Live GoldAPI Reference Price + News + Apify
+  // STAGE 3: Prepare 15M structure + macro/news references
   callbacks.onStage(
-    5,
+    3,
     totalStages,
-    'checking_gold_price',
+    'analyzing_15m',
     language === 'fa'
-      ? 'در حال استعلام قیمت لحظه‌ای مرجع طلا از GoldAPI و بررسی اخبار اقتصادی...'
-      : 'Checking live GoldAPI XAUUSD reference price and economic context...'
+      ? 'در حال آماده‌سازی ساختار بازار 15M، نقدینگی و اخبار اقتصادی...'
+      : 'Preparing 15M market structure, liquidity, and macro context...'
   );
 
   const withTimeout = <T>(promise: Promise<T>, ms: number, fallback: T): Promise<T> =>
@@ -395,6 +399,16 @@ export async function runMultiTimeframeAnalysis(params: {
 
   const currentApify = getApifyStatus();
 
+  // STAGE 4: Check Live Gold Reference Price + News + Apify
+  callbacks.onStage(
+    4,
+    totalStages,
+    'checking_gold_price',
+    language === 'fa'
+      ? 'در حال استعلام قیمت لحظه‌ای مرجع طلا و بررسی اخبار اقتصادی...'
+      : 'Checking live GoldAPI XAUUSD reference price and economic context...'
+  );
+
   const [goldData, newsState, apifyState]: [GoldMarketData, NewsFeedState, ReturnType<typeof getApifyStatus>] =
     await Promise.all([
       fetchGoldReferencePrice(false),
@@ -403,15 +417,6 @@ export async function runMultiTimeframeAnalysis(params: {
         ? withTimeout(runApifySupplementarySync(), 6000, currentApify)
         : Promise.resolve(currentApify),
     ]);
-
-  callbacks.onStage(
-    3,
-    totalStages,
-    'analyzing_15m',
-    language === 'fa'
-      ? 'در حال ارسال همزمان سه چارت به Gemini Vision برای تحلیل ساختار 15M و نقدینگی...'
-      : 'Analyzing 1H trend, 15M liquidity & structure with Gemini Vision...'
-  );
 
   const goldContextText =
     goldData.price !== null
@@ -465,13 +470,14 @@ Execution Checklist:
     goldData.price ?? 'UNAVAILABLE'
   }) in plannedVsCurrentNote, WITHOUT rejecting valid historical, replay, or broker-offset charts as NO TRADE.`;
 
+  // STAGE 5: Evaluate technical confirmations, RR, and chart structure
   callbacks.onStage(
-    4,
+    5,
     totalStages,
-    'finding_5m_entry',
+    'evaluating_confirmations',
     language === 'fa'
-      ? 'در حال بررسی تاییدیه ورود در تایم‌فریم 5M و الگوهای کندلی...'
-      : 'Evaluating 5M entry confirmation and candlestick triggers...'
+      ? 'در حال ارزیابی تاییدیه‌های تکنیکال چارت‌ها و بررسی نسبت ریسک به ریوارد (RR)...'
+      : 'Evaluating technical confirmations across all charts and Risk-to-Reward (RR)...'
   );
 
   const toDataUrl = (chart: UploadedChartInput) =>
@@ -480,10 +486,11 @@ Execution Checklist:
       : `data:${chart.mimeType};base64,${chart.base64}`;
 
   let parsedRaw: Record<string, unknown>;
-  let usedGptPrimary = false;
   let usedGeminiPrimary = false;
   let primaryVisionLabel = 'gemini-3.1-flash-lite';
   let moondreamScoutNote = '';
+  let lastTerminalProvider: 'Gemini' | 'CloudflareAI' = 'Gemini';
+
   try {
     const sharedParts = [
       {
@@ -577,7 +584,8 @@ Execution Checklist:
     let geminiFailure: unknown = null;
     let parsedFromGemini: Record<string, unknown> | null = null;
 
-    if (hasGemini) {
+    // Skip Gemini immediately when all keys are already blocked/quota-cooled and free Cloudflare models are ready
+    if (hasHealthyGemini || (hasGemini && !hasCloudflareAi)) {
       try {
         let response: Awaited<ReturnType<typeof runWithModel>> | null = null;
         let usedGemModel = GEMINI_VISION_CASCADE[0].model;
@@ -602,11 +610,19 @@ Execution Checklist:
             ) {
               throw modelErr;
             }
+            const action = classifyGeminiRetryAction(msg);
+            if (
+              hasCloudflareAi &&
+              (action === 'rotate_auth' || getGeminiPoolMaskedSummary(spec.model).healthyKeys === 0)
+            ) {
+              // Immediately hand over to free Cloudflare Vision models instead of wasting latency on failing Gemini models
+              break;
+            }
           }
         }
 
         if (!response) {
-          throw lastCascadeError || new Error('All Gemini Vision models failed.');
+          throw lastCascadeError || new Error('Gemini Vision failed across available keys/models.');
         }
 
         const jsonText = (response.text ?? '').trim();
@@ -624,98 +640,47 @@ Execution Checklist:
       }
     }
 
-    let parsedFromBackup: Record<string, unknown> | null = null;
-    let backupFailure: unknown = null;
-
     if (parsedFromGemini) {
       parsedRaw = parsedFromGemini;
+    } else if (hasCloudflareAi) {
+      lastTerminalProvider = 'CloudflareAI';
+      callbacks.onStage(
+        5,
+        totalStages,
+        'evaluating_confirmations',
+        language === 'fa'
+          ? 'در حال ارزیابی تاییدیه‌های تکنیکال چارت‌ها با مدل‌های رایگان Cloudflare Vision (Gemma 4 26B / Qwen 3.8 27B / Llama 4 Scout / Moondream 3.1)...'
+          : 'Evaluating chart confirmations with free Cloudflare Vision specialists (Gemma 4 26B / Qwen 3.8 27B / Llama 4 Scout / Moondream 3.1)...'
+      );
+      const cfResult = await analyzeChartsWithCloudflareVision({
+        charts: [
+          { timeframe: '1H', mimeType: chart1H.mimeType, dataUrl: toDataUrl(chart1H) },
+          { timeframe: '15M', mimeType: chart15M.mimeType, dataUrl: toDataUrl(chart15M) },
+          { timeframe: '5M', mimeType: chart5M.mimeType, dataUrl: toDataUrl(chart5M) },
+        ],
+        systemInstruction: GEMINI_SYSTEM_INSTRUCTION,
+        userPrompt,
+        onModelSuccess: () => {
+          runtimeStore.recordApiSuccess('CloudflareAI');
+        },
+        onModelError: (modelId, msg) => {
+          runtimeStore.recordApiError('CloudflareAI', `${modelId}: ${msg}`, 'error');
+        },
+      });
+      parsedRaw = cfResult.parsedRaw;
+      primaryVisionLabel = cfResult.modelId;
+      moondreamScoutNote = cfResult.moondreamScoutNote;
     } else {
-      if (hasGpt) {
-        callbacks.onStage(
-          4,
-          totalStages,
-          'finding_5m_entry',
-          language === 'fa'
-            ? 'محدودیت یا خطای Gemini؛ در حال انتقال تحلیل چارت‌ها به هوش مصنوعی پشتیبان (GPT / Genspark / ExperientialLabs)...'
-            : 'Gemini unavailable or rate-limited; switching to backup AI Vision (GPT / Genspark / ExperientialLabs)...'
-        );
-        let activeBackupProvider: BackupAiProvider =
-          getOpenAiOnlyKeys().length > 0
-            ? 'GPT'
-            : getGensparkApiKeys().length > 0
-              ? 'Genspark'
-              : getExperientialLabsApiKeys().length > 0
-                ? 'ExperientialLabs'
-                : 'GPT';
-        try {
-          parsedFromBackup = await analyzeChartsWithGpt({
-            charts: [
-              { timeframe: '1H', mimeType: chart1H.mimeType, dataUrl: toDataUrl(chart1H) },
-              { timeframe: '15M', mimeType: chart15M.mimeType, dataUrl: toDataUrl(chart15M) },
-              { timeframe: '5M', mimeType: chart5M.mimeType, dataUrl: toDataUrl(chart5M) },
-            ],
-            systemInstruction: GEMINI_SYSTEM_INSTRUCTION,
-            userPrompt,
-            callbacks: {
-              onProviderSuccess: (provider) => {
-                activeBackupProvider = provider;
-                runtimeStore.recordApiSuccess(provider);
-              },
-              onProviderError: (provider, message) => {
-                activeBackupProvider = provider;
-                runtimeStore.recordApiError(provider, message, 'error');
-              },
-            },
-          });
-          usedGptPrimary = true;
-          primaryVisionLabel = `${activeBackupProvider} (${getModelNameForProvider(activeBackupProvider)})`;
-        } catch (gptErr) {
-          backupFailure = gptErr;
-          const gptMsg = gptErr instanceof Error ? gptErr.message : 'Backup AI Vision fallback failed.';
-          runtimeStore.recordApiError(activeBackupProvider, gptMsg, 'error');
-        }
-      }
-
-      if (parsedFromBackup) {
-        parsedRaw = parsedFromBackup;
-      } else if (hasCloudflareAi) {
-        callbacks.onStage(
-          4,
-          totalStages,
-          'finding_5m_entry',
-          language === 'fa'
-            ? 'در حال اجرای تحلیل تخصصی تصاویر چارت با مدل‌های رایگان Cloudflare Vision (Gemma 4 26B / Qwen 3.8 27B / Llama 4 Scout / Moondream 3.1)...'
-            : 'Analyzing charts with Cloudflare Vision specialists (Gemma 4 26B / Qwen 3.8 27B / Llama 4 Scout / Moondream 3.1)...'
-        );
-        try {
-          const cfResult = await analyzeChartsWithCloudflareVision({
-            charts: [
-              { timeframe: '1H', mimeType: chart1H.mimeType, dataUrl: toDataUrl(chart1H) },
-              { timeframe: '15M', mimeType: chart15M.mimeType, dataUrl: toDataUrl(chart15M) },
-              { timeframe: '5M', mimeType: chart5M.mimeType, dataUrl: toDataUrl(chart5M) },
-            ],
-            systemInstruction: GEMINI_SYSTEM_INSTRUCTION,
-            userPrompt,
-            onModelSuccess: () => {
-              runtimeStore.recordApiSuccess('CloudflareAI');
-            },
-            onModelError: (modelId, msg) => {
-              runtimeStore.recordApiError('CloudflareAI', `${modelId}: ${msg}`, 'error');
-            },
-          });
-          parsedRaw = cfResult.parsedRaw;
-          primaryVisionLabel = cfResult.modelId;
-          moondreamScoutNote = cfResult.moondreamScoutNote;
-        } catch (cfErr) {
-          throw geminiFailure || backupFailure || cfErr;
-        }
-      } else {
-        throw geminiFailure || backupFailure || new Error('No AI analysis provider succeeded.');
-      }
+      throw geminiFailure || new Error('Gemini Vision failed and free Cloudflare Vision fallback is not configured.');
     }
   } catch (err) {
     const rawMsg = err instanceof Error ? err.message : 'AI Vision request failed.';
-    const friendly = formatGeminiErrorMessage(rawMsg, language);
+    const friendly =
+      lastTerminalProvider === 'Gemini'
+        ? formatGeminiErrorMessage(rawMsg, language)
+        : language === 'fa'
+          ? `خطا در اجرای تحلیل با مدل‌های رایگان Cloudflare AI: ${rawMsg}`
+          : `Free Cloudflare AI Vision analysis error: ${rawMsg}`;
     runtimeStore.addAnalysisLog({
       id: analysisId,
       createdAt: new Date().toISOString(),
@@ -724,17 +689,10 @@ Execution Checklist:
       error: friendly,
       goldReferencePrice: goldData.price,
     });
-    throw Object.assign(new Error(friendly), { code: 'GEMINI_ERROR' });
+    throw Object.assign(new Error(friendly), {
+      code: lastTerminalProvider === 'Gemini' ? 'GEMINI_ERROR' : 'CLOUDFLARE_AI_ERROR',
+    });
   }
-
-  callbacks.onStage(
-    6,
-    totalStages,
-    'evaluating_confirmations',
-    language === 'fa'
-      ? 'در حال راستی‌آزمایی نسبت ریسک به ریوارد (RR >= 1:1.5) و هم‌خوانی قیمت مرجع...'
-      : 'Verifying Risk-to-Reward (>= 1:1.5) and GoldAPI price consistency...'
-  );
 
   // Extract structured fields safely
   const rawDecision = normalizeDecision(parsedRaw.finalDecision as string | undefined);
@@ -812,6 +770,21 @@ Execution Checklist:
 
   const overallScore = calculateOverallTechnicalScore(scoreFields);
 
+  // STAGE 6: Present / finalize 5M entry setup & signal AFTER technical confirmations & RR evaluation
+  callbacks.onStage(
+    6,
+    totalStages,
+    'finding_5m_entry',
+    finalDecision !== 'NO TRADE'
+      ? language === 'fa'
+        ? 'تاییدیه‌های تکنیکال و RR تایید شدند؛ در حال تثبیت ستاپ ورود 5M و ارائه سیگنال...'
+        : 'Technical confirmations & RR verified; finalizing 5M entry setup & signal...'
+      : language === 'fa'
+        ? 'ارزیابی تاییدیه‌های تکنیکال تکمیل شد؛ بررسی نهایی ستاپ 5M و تصمیم عدم معامله...'
+        : 'Technical confirmations complete; finalizing 5M setup check (NO TRADE)...'
+  );
+
+  // STAGE 7: Entry-Point Council (with working GPT only inside council) + Final Report
   callbacks.onStage(
     7,
     totalStages,
@@ -827,13 +800,10 @@ Execution Checklist:
   const fund = (parsedRaw.fundamentalContext || {}) as Record<string, string>;
   const expl = (parsedRaw.detailedExplanation || {}) as Record<string, string>;
 
-  let gptSecondOpinionNote = '';
-  let gptRiskAdvisory = '';
   const councilVerdicts: AiCouncilMemberVerdict[] = [];
 
   const runCloudGptCouncilMember = async (): Promise<void> => {
-    if (usedGptPrimary || !hasGpt) return;
-    if (skipGptReview && finalDecision === 'NO TRADE') return;
+    if (!hasGpt || finalDecision === 'NO TRADE') return;
     let reviewProvider = 'GPT' as BackupAiProvider;
     const start = Date.now();
     try {
@@ -873,21 +843,6 @@ Execution Checklist:
             : 'GPT';
 
       if (review.verificationNote) {
-        const prefix =
-          language === 'fa'
-            ? review.alignmentConfirmed
-              ? `تاییدیه دوگانه ${providerLabel}:`
-              : `یادداشت ریسک ${providerLabel}:`
-            : review.alignmentConfirmed
-              ? `${providerLabel} Second-Opinion Verified:`
-              : `${providerLabel} Second-Opinion Caution:`;
-        gptSecondOpinionNote = `${prefix} ${review.verificationNote}`;
-      }
-      if (review.riskAdvisory) {
-        gptRiskAdvisory = review.riskAdvisory;
-      }
-
-      if (finalDecision !== 'NO TRADE' && review.verificationNote) {
         councilVerdicts.push({
           id: `cloud-${reviewProvider.toLowerCase()}`,
           modelId: getModelNameForProvider(reviewProvider),
@@ -904,12 +859,18 @@ Execution Checklist:
         });
       }
     } catch {
-      // Provider errors recorded via callbacks; second-opinion review is optional.
+      // GPT service participates silently inside the council only when working.
     }
   };
 
   const runGeminiCouncilAuditor = async (): Promise<void> => {
-    if (usedGeminiPrimary || !hasGemini || finalDecision === 'NO TRADE') return;
+    if (
+      usedGeminiPrimary ||
+      getGeminiPoolMaskedSummary('gemini-3.5-flash-lite').healthyKeys === 0 ||
+      finalDecision === 'NO TRADE'
+    ) {
+      return;
+    }
     const start = Date.now();
     try {
       const gemPrompt = `${
@@ -962,7 +923,12 @@ Return ONLY valid JSON: {"stance":"APPROVE"|"CAUTION"|"REJECT","confidence":0-10
     }
   };
 
-  if (finalDecision !== 'NO TRADE' && (hasCloudflareAi || (!skipGptReview && hasGpt) || (!usedGeminiPrimary && hasGemini))) {
+  if (
+    finalDecision !== 'NO TRADE' &&
+    (hasCloudflareAi ||
+      hasGpt ||
+      (!usedGeminiPrimary && getGeminiPoolMaskedSummary('gemini-3.5-flash-lite').healthyKeys > 0))
+  ) {
     callbacks.onStage(
       7,
       totalStages,
@@ -1006,7 +972,7 @@ Return ONLY valid JSON: {"stance":"APPROVE"|"CAUTION"|"REJECT","confidence":0-10
             },
           })
         : Promise.resolve([]),
-      !skipGptReview ? runCloudGptCouncilMember() : Promise.resolve(),
+      runCloudGptCouncilMember(),
       runGeminiCouncilAuditor(),
     ]);
 
@@ -1014,8 +980,6 @@ Return ONLY valid JSON: {"stance":"APPROVE"|"CAUTION"|"REJECT","confidence":0-10
       runtimeStore.recordApiSuccess('CloudflareAI');
       councilVerdicts.push(...cfVerdicts);
     }
-  } else if (!skipGptReview && !usedGptPrimary && hasGpt) {
-    await runCloudGptCouncilMember();
   }
 
   const aiCouncil =
@@ -1115,9 +1079,7 @@ Return ONLY valid JSON: {"stance":"APPROVE"|"CAUTION"|"REJECT","confidence":0-10
           : 'News data is currently unavailable.',
       newsImpact: newsState.providerConfigured ? String(fund.newsImpact || '') : 'N/A',
       usdContext: String(fund.usdContext || (newsState.providerConfigured ? '' : 'N/A')),
-      riskConditions: gptRiskAdvisory
-        ? `${String(fund.riskConditions || '')}${fund.riskConditions ? '\n' : ''}${gptRiskAdvisory}`
-        : String(fund.riskConditions || ''),
+      riskConditions: String(fund.riskConditions || ''),
       newsAvailable: newsState.providerConfigured && newsState.items.length > 0,
     },
     setupInvalidation: String(parsedRaw.setupInvalidation || ''),
@@ -1132,7 +1094,6 @@ Return ONLY valid JSON: {"stance":"APPROVE"|"CAUTION"|"REJECT","confidence":0-10
               language === 'fa' ? 'بررسی بصری Moondream 3.1 (5M):' : 'Moondream 3.1 Visual Check (5M):'
             } ${moondreamScoutNote}`
           : '',
-        gptSecondOpinionNote.trim(),
       ]
         .filter(Boolean)
         .join('\n\n'),

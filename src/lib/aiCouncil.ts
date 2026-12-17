@@ -197,7 +197,11 @@ export function clampConfidence(raw: unknown, fallback = 70): number {
 }
 
 export function extractJsonObjectFromModelText(raw: string): Record<string, unknown> {
-  const cleaned = raw
+  const withoutThoughts = raw
+    .replace(/<thought>[\s\S]*?<\/thought>/gi, '')
+    .replace(/<think>[\s\S]*?<\/think>/gi, '');
+
+  const cleaned = withoutThoughts
     .replace(/^```json\s*/i, '')
     .replace(/^```\s*/i, '')
     .replace(/```$/i, '')
@@ -210,6 +214,51 @@ export function extractJsonObjectFromModelText(raw: string): Record<string, unkn
     }
   } catch {
     // Fall back to balanced brace extraction below
+  }
+
+  // Scan top-level balanced {...} blocks in reverse preference (or valid JSON candidates)
+  let inString = false;
+  let escaped = false;
+  let depth = 0;
+  let startIdx = -1;
+  const candidates: string[] = [];
+
+  for (let i = 0; i < cleaned.length; i++) {
+    const ch = cleaned[i];
+    if (escaped) {
+      escaped = false;
+      continue;
+    }
+    if (ch === '\\' && inString) {
+      escaped = true;
+      continue;
+    }
+    if (ch === '"') {
+      inString = !inString;
+      continue;
+    }
+    if (inString) continue;
+    if (ch === '{') {
+      if (depth === 0) startIdx = i;
+      depth += 1;
+    } else if (ch === '}' && depth > 0) {
+      depth -= 1;
+      if (depth === 0 && startIdx >= 0) {
+        candidates.push(cleaned.slice(startIdx, i + 1));
+        startIdx = -1;
+      }
+    }
+  }
+
+  for (let i = candidates.length - 1; i >= 0; i--) {
+    try {
+      const parsed = JSON.parse(candidates[i]);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        return parsed as Record<string, unknown>;
+      }
+    } catch {
+      // Try earlier candidate
+    }
   }
 
   const firstBrace = cleaned.indexOf('{');

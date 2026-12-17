@@ -7,7 +7,6 @@ import {
   Eye,
   Loader2,
   RefreshCw,
-  ShieldCheck,
   Trash2,
   Upload,
 } from 'lucide-react';
@@ -20,12 +19,7 @@ import type {
   TimeframeSlot,
 } from '../types.ts';
 import { getT } from '../i18n/translations.ts';
-import {
-  applyGptValidationToReport,
-  getGptValidationStatus,
-  type GptValidationStatus,
-  validateAnalysisWithGpt,
-} from '../lib/gpt.ts';
+import { getGptValidationStatus, type GptValidationStatus } from '../lib/gpt.ts';
 import {
   formatClientNetworkError,
   parseNdjsonChunk,
@@ -63,7 +57,6 @@ export function AnalysisPage({ language, onAnalysisComplete }: AnalysisPageProps
   const [activeStage, setActiveStage] = useState(0);
   const [stageMessage, setStageMessage] = useState('');
   const [submitError, setSubmitError] = useState<string | null>(null);
-  const [useGptValidation, setUseGptValidation] = useState(false);
   const [gptStatus, setGptStatus] = useState<GptValidationStatus>({
     configured: false,
     model: 'gpt-4o-mini',
@@ -179,7 +172,6 @@ export function AnalysisPage({ language, onAnalysisComplete }: AnalysisPageProps
     try {
       const payload = {
         language,
-        skipGptReview: true,
         charts: SLOTS.map((slot) => {
           const c = charts[slot]!;
           return {
@@ -287,25 +279,7 @@ export function AnalysisPage({ language, onAnalysisComplete }: AnalysisPageProps
         );
       }
 
-      let enrichedReport: AnalysisReport = finalReport;
-      if (useGptValidation && gptStatus.configured) {
-        setStageMessage(t.gptValidationStage);
-        try {
-          const validation = await validateAnalysisWithGpt(finalReport, language);
-          if (validation.ok && validation.configured) {
-            enrichedReport = applyGptValidationToReport(finalReport, validation, language);
-          } else if (validation.error) {
-            console.warn('[gpt-validation] Secondary validation skipped:', validation.error);
-          }
-        } catch (gptErr) {
-          console.warn(
-            '[gpt-validation] Secondary validation error (primary Gemini report preserved):',
-            gptErr instanceof Error ? gptErr.message : gptErr
-          );
-        }
-      }
-
-      onAnalysisComplete(enrichedReport);
+      onAnalysisComplete(finalReport);
     } catch (err) {
       setSubmitError(formatClientNetworkError(err, language, { payloadBytes }));
     } finally {
@@ -484,36 +458,6 @@ export function AnalysisPage({ language, onAnalysisComplete }: AnalysisPageProps
           <p className="text-xs text-[#9A9891]">{t.pipelineNote}</p>
         </section>
       )}
-
-      {/* Optional Secondary GPT Validation Layer */}
-      <section className="aurum-glass rounded-xl p-4 sm:p-5 border border-white/10">
-        <label className="flex items-start gap-3 cursor-pointer select-none">
-          <input
-            type="checkbox"
-            checked={useGptValidation}
-            onChange={(e) => setUseGptValidation(e.target.checked)}
-            disabled={isAnalyzing || !gptStatus.configured}
-            className="mt-1 h-4 w-4 rounded border-[#D4AF37]/50 bg-black/50 text-[#D4AF37] focus:ring-[#D4AF37]/60 disabled:opacity-50"
-          />
-          <div className="space-y-1 flex-1">
-            <div className="flex flex-wrap items-center gap-2">
-              <ShieldCheck className="w-4 h-4 text-[#D4AF37]" />
-              <span className="text-sm font-semibold text-[#F3E5AB]">
-                {t.gptValidationTitle}
-              </span>
-              {gptStatus.configured && (
-                <span className="font-mono-num text-[11px] px-2 py-0.5 rounded border border-[#D4AF37]/30 bg-[#D4AF37]/10 text-[#F3E5AB]">
-                  {gptStatus.model}
-                </span>
-              )}
-            </div>
-            <p className="text-xs text-[#9A9891] leading-relaxed">{t.gptValidationDesc}</p>
-            {!gptStatus.configured && (
-              <p className="text-[11px] text-amber-300/80">{t.gptValidationUnconfigured}</p>
-            )}
-          </div>
-        </label>
-      </section>
 
       {/* Cloudflare Free Specialist Vision & Entry-Point Council Roster */}
       <section className="aurum-glass rounded-xl p-5 border border-[#D4AF37]/20 space-y-4">

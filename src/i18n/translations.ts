@@ -103,12 +103,13 @@ export const translations = {
         'اعتبارسنجی چارت‌های آپلودشده',
         'خواندن چارت تایم‌فریم 1H',
         'تحلیل ساختار بازار 15M',
-        'یافتن ستاپ ورود در 5M',
         'بررسی قیمت مرجع لحظه‌ای طلا',
         'ارزیابی تاییدیه‌های تکنیکال و RR',
+        'یافتن ستاپ ورود در 5M و ارائه سیگنال',
         'تولید گزارش نهایی تحلیل',
       ],
-      pipelineNote: 'تمامی مراحل مستقیماً توسط سرور و Gemini Vision اجرا می‌شوند (بدون شبیه‌سازی).',
+      pipelineNote:
+        'تمامی مراحل مستقیماً توسط سرور و مدل‌های بینایی (Gemini Vision یا در صورت خطا/اتمام سهمیه، مدل‌های رایگان Cloudflare Vision) اجرا می‌شوند.',
       gptValidationTitle: 'اعتبارسنجی ثانویه با سرویس GPT (اختیاری)',
       gptValidationDesc:
         'پس از اتمام تحلیل تصویری Gemini Vision، جهت بازار، نسبت ریسک به ریوارد و هم‌خوانی با قیمت مرجع توسط سرویس OpenAI-compatible سرور راستی‌آزمایی می‌شود.',
@@ -119,7 +120,7 @@ export const translations = {
         'اعتبارسنجی ثانویه GPT تکمیل نشد، اما گزارش اصلی Gemini Vision بدون تغییر حفظ گردید.',
       specialistsTitle: 'تیم هوش مصنوعی‌های رایگان متخصص چارت و همفکری نقطه ورود (Cloudflare AI)',
       specialistsDesc:
-        'علاوه بر Gemini و سرویس پشتیبان، بهترین مدل‌های تخصصی برای آنالیز تصویر چارت و همفکری در لحظه پیدا شدن نقطه ورود (BUY / SELL) به‌صورت خودکار همکاری می‌کنند:',
+        'در کنار Gemini (و به‌صورت خودکار در زمان خطا، مشکل احراز هویت یا اتمام سهمیه آن)، مدل‌های رایگان زیر تحلیل تصویر چارت را بر عهده می‌گیرند و در صورت یافتن نقطه ورود (BUY / SELL)، با همراهی سرویس‌های فعال در شورای همفکری همکاری می‌کنند:',
       specialistsVisionLabel: 'متخصصان آنالیز عکس چارت (Vision)',
       specialistsCouncilLabel: 'شورای همفکری تخصصی نقطه ورود (Technical Council)',
       specialistsActiveBadge: 'متصل و آماده همفکری',
@@ -475,12 +476,13 @@ export const translations = {
         'Validating uploaded charts',
         'Reading the 1H chart',
         'Analyzing the 15M structure',
-        'Finding the 5M entry setup',
         'Checking the live Gold reference price',
         'Evaluating technical confirmations & RR',
+        'Finding the 5M entry setup & signal',
         'Generating the final report',
       ],
-      pipelineNote: 'Stages track real backend execution across GoldAPI, Apify, and Gemini Vision.',
+      pipelineNote:
+        'Stages track real backend execution across GoldAPI, Apify, Gemini Vision, and automatic free Cloudflare Vision fallback.',
       gptValidationTitle: 'Secondary GPT Validation Layer (Optional)',
       gptValidationDesc:
         'Optionally cross-check Gemini Vision’s completed trading plan, Risk-to-Reward alignment, and GoldAPI proximity via the server-side OpenAI-compatible service.',
@@ -491,7 +493,7 @@ export const translations = {
         'Secondary GPT validation could not be completed; Gemini Vision’s primary report was preserved.',
       specialistsTitle: 'Free Specialist Vision & Entry-Point AI Council (Cloudflare Workers AI)',
       specialistsDesc:
-        'Alongside Gemini and cloud backups, dedicated specialist models inspect chart images and convene automatically as a Technical Entry Council whenever a BUY or SELL setup is detected:',
+        'Automatically takes over chart inspection whenever Gemini hits auth/quota limits, and convenes with any active cloud AI models as a Technical Entry Council when a BUY or SELL setup is confirmed:',
       specialistsVisionLabel: 'Chart Image Vision Specialists',
       specialistsCouncilLabel: 'Entry-Point Technical Council',
       specialistsActiveBadge: 'Connected & Ready',

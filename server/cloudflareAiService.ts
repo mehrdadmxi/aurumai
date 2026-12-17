@@ -88,6 +88,18 @@ export function extractTextFromCloudflareResponse(payload: unknown): string {
   const extractChoice = (choices?: Array<{ message?: { content?: unknown; reasoning_content?: unknown } }>) => {
     const msg = Array.isArray(choices) ? choices[0]?.message : undefined;
     if (typeof msg?.content === 'string' && msg.content.trim()) return msg.content.trim();
+    if (Array.isArray(msg?.content)) {
+      const parts: string[] = [];
+      for (const block of msg.content) {
+        if (!block || typeof block !== 'object') continue;
+        const b = block as { type?: unknown; text?: unknown };
+        if (b.type === 'thinking' || b.type === 'reasoning') continue;
+        if (typeof b.text === 'string' && b.text.trim()) {
+          parts.push(b.text.trim());
+        }
+      }
+      if (parts.length > 0) return parts.join('\n');
+    }
     if (typeof msg?.reasoning_content === 'string' && msg.reasoning_content.trim()) {
       return msg.reasoning_content.trim();
     }
@@ -165,6 +177,7 @@ async function runCloudflareModelText(params: {
   const maxTokens = params.maxTokens ?? 1200;
   const binding = getAiBinding();
 
+  let bindingError: unknown = null;
   if (binding) {
     const runWithTimeout = async (inputPayload: Record<string, unknown>) => {
       let timer: ReturnType<typeof setTimeout> | undefined;
@@ -183,45 +196,70 @@ async function runCloudflareModelText(params: {
       }
     };
 
-    if (params.moondreamImageDataUrl && params.moondreamPrompt) {
+    try {
+      if (params.moondreamImageDataUrl && params.moondreamPrompt) {
+        try {
+          const rawNative = await runWithTimeout({
+            task: 'query',
+            image: params.moondreamImageDataUrl,
+            question: params.moondreamPrompt,
+          });
+          const text = extractTextFromCloudflareResponse(rawNative);
+          if (text) return text;
+        } catch {
+          // Fall back to standard chat/messages interface below
+        }
+      }
+
+      if (params.modelId === '@cf/openai/gpt-oss-20b') {
+        try {
+          const rawResponses = await runWithTimeout({
+            input: params.messages,
+          });
+          const text = extractTextFromCloudflareResponse(rawResponses);
+          if (text) return text;
+        } catch {
+          // Fall back to standard messages schema below
+        }
+      }
+
       try {
-        const rawNative = await runWithTimeout({
-          task: 'query',
-          image: params.moondreamImageDataUrl,
-          question: params.moondreamPrompt,
+        const raw = await runWithTimeout({
+          messages: params.messages,
+          temperature,
+          max_tokens: maxTokens,
         });
-        const text = extractTextFromCloudflareResponse(rawNative);
+        const text = extractTextFromCloudflareResponse(raw);
         if (text) return text;
-      } catch {
-        // Fall back to standard chat/messages interface below
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err || '');
+        if (params.modelId.includes('llama') && /agree|license|accept/i.test(msg)) {
+          await runWithTimeout({ prompt: 'agree' }).catch(() => undefined);
+          const retryRaw = await runWithTimeout({
+            messages: params.messages,
+            temperature,
+            max_tokens: maxTokens,
+          });
+          const retryText = extractTextFromCloudflareResponse(retryRaw);
+          if (retryText) return retryText;
+        }
+        throw err;
+      }
+
+      throw new Error(`Cloudflare AI binding returned empty output for ${params.modelId}.`);
+    } catch (err) {
+      bindingError = err;
+      // If REST API credentials are also configured, allow falling through to REST API below
+      if (!(getCloudflareAccountId() && getCloudflareApiToken())) {
+        throw err;
       }
     }
-
-    if (params.modelId === '@cf/openai/gpt-oss-20b') {
-      try {
-        const rawResponses = await runWithTimeout({
-          input: params.messages,
-        });
-        const text = extractTextFromCloudflareResponse(rawResponses);
-        if (text) return text;
-      } catch {
-        // Fall back to standard messages schema below
-      }
-    }
-
-    const raw = await runWithTimeout({
-      messages: params.messages,
-      temperature,
-      max_tokens: maxTokens,
-    });
-    const text = extractTextFromCloudflareResponse(raw);
-    if (text) return text;
-    throw new Error(`Cloudflare AI binding returned empty output for ${params.modelId}.`);
   }
 
   const accountId = getCloudflareAccountId();
   const apiToken = getCloudflareApiToken();
   if (!accountId || !apiToken) {
+    if (bindingError instanceof Error) throw bindingError;
     throw Object.assign(
       new Error(
         'Cloudflare Workers AI is not configured (missing env.AI binding or CLOUDFLARE_ACCOUNT_ID + CLOUDFLARE_API_TOKEN).'
@@ -425,9 +463,6 @@ export async function analyzeChartsWithCloudflareVision(params: {
   onModelError?: (modelId: string, error: string) => void;
 }): Promise<{ parsedRaw: Record<string, unknown>; modelId: string; moondreamScoutNote: string }> {
   const chart5M = params.charts.find((c) => c.timeframe === '5M');
-  const moondreamPromise = chart5M
-    ? scoutChartWithMoondream({ chart5mDataUrl: chart5M.dataUrl })
-    : Promise.resolve('');
 
   const contentParts: Exclude<ChatMessageContent, string> = [];
   for (const chart of params.charts) {
@@ -457,7 +492,7 @@ Return ONLY a single valid JSON object (no markdown fences) matching:
 }`,
   });
 
-  let lastError: unknown = null;
+  const modelErrors: string[] = [];
   for (const spec of CLOUDFLARE_VISION_CASCADE) {
     try {
       const rawText = await runCloudflareModelText({
@@ -467,11 +502,13 @@ Return ONLY a single valid JSON object (no markdown fences) matching:
           { role: 'user', content: contentParts },
         ],
         temperature: 0.15,
-        maxTokens: 2400,
-        timeoutMs: 15_000,
+        maxTokens: 2200,
+        timeoutMs: 25_000,
       });
       const parsedRaw = extractJsonObjectFromModelText(rawText);
-      const moondreamScoutNote = await moondreamPromise;
+      const moondreamScoutNote = chart5M
+        ? await scoutChartWithMoondream({ chart5mDataUrl: chart5M.dataUrl })
+        : '';
       params.onModelSuccess?.(spec.modelId);
       return {
         parsedRaw,
@@ -479,17 +516,17 @@ Return ONLY a single valid JSON object (no markdown fences) matching:
         moondreamScoutNote,
       };
     } catch (err) {
-      lastError = err;
-      params.onModelError?.(
-        spec.modelId,
-        err instanceof Error ? err.message : String(err)
-      );
+      const errMsg = err instanceof Error ? err.message : String(err);
+      modelErrors.push(`${spec.displayName}: ${errMsg}`);
+      params.onModelError?.(spec.modelId, errMsg);
     }
   }
 
-  throw lastError instanceof Error
-    ? lastError
-    : new Error('All Cloudflare Vision specialists failed to analyze the charts.');
+  throw new Error(
+    modelErrors.length > 0
+      ? `Cloudflare Vision specialists failed (${modelErrors.join(' | ')})`
+      : 'All Cloudflare Vision specialists failed to analyze the charts.'
+  );
 }
 
 export async function runCloudflareEntryCouncil(params: {

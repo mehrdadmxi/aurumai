@@ -1413,3 +1413,393 @@ test('OpenAI-compatible providers sanitize "GPT" placeholder model and auto-disc
   }
 });
 
+test('/api/analyze emits 5M entry stage after confirmations/RR, falls back from Gemini 403 to free Cloudflare models, and uses GPT only inside Entry-Point Council on BUY/SELL', async () => {
+  const envKeys = [
+    'GEMINI_API_KEY',
+    'GEMINI_API_KEYS',
+    'OPENAI_API_KEY',
+    'OPENAI_API_KEYS',
+    'GENSPARK_API_KEY',
+    'EXPERIENTIALLABS_API_KEY',
+    'CLOUDFLARE_ACCOUNT_ID',
+    'CLOUDFLARE_API_TOKEN',
+  ] as const;
+  const savedEnv = Object.fromEntries(envKeys.map((k) => [k, process.env[k]]));
+  const originalFetch = globalThis.fetch;
+  const { clearGeminiCooldownsForTests } = await import('../../server/geminiPool.ts');
+  const { clearGptCooldownsForTests } = await import('../../server/openaiService.ts');
+  const { extractJsonObjectFromModelText } = await import('./aiCouncil.ts');
+
+  // Verify thinking tags & extra braces do not break JSON extraction
+  const extracted = extractJsonObjectFromModelText(
+    '<thought>Checking levels {2650} first...</thought>\n```json\n{"finalDecision":"BUY","score":8}\n```'
+  );
+  assert.equal(extracted.finalDecision, 'BUY');
+
+  for (const k of envKeys) delete process.env[k];
+  clearGeminiCooldownsForTests();
+  clearGptCooldownsForTests();
+  process.env.GEMINI_API_KEY = 'invalid-gemini-key-403';
+  process.env.OPENAI_API_KEY = 'sk-council-only-key';
+  process.env.CLOUDFLARE_ACCOUNT_ID = 'cf-acct-fb';
+  process.env.CLOUDFLARE_API_TOKEN = 'cf-tok-fb';
+
+  const tinyPngBase64 =
+    'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO2nX4oAAAAASUVORK5CYII=';
+
+  let openaiVisionCalled = false;
+  let openaiCouncilCalled = false;
+  let geminiCalls = 0;
+
+  try {
+    await withServer(async (baseUrl) => {
+      globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+        const target =
+          typeof input === 'string'
+            ? input
+            : input instanceof URL
+              ? input.toString()
+              : input.url;
+
+        if (target.startsWith('http://127.0.0.1:')) {
+          return originalFetch(input, init);
+        }
+
+        if (target.includes('generativelanguage.googleapis.com')) {
+          geminiCalls += 1;
+          return new Response(
+            JSON.stringify({
+              error: { code: 403, message: 'API_KEY_INVALID', status: 'PERMISSION_DENIED' },
+            }),
+            { status: 403, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
+
+        if (target.startsWith('https://api.openai.com/')) {
+          const bodyStr = String(init?.body || '');
+          if (bodyStr.includes('image_url')) {
+            openaiVisionCalled = true;
+          } else {
+            openaiCouncilCalled = true;
+          }
+          return new Response(
+            JSON.stringify({
+              choices: [
+                {
+                  message: {
+                    content: JSON.stringify({
+                      alignmentConfirmed: true,
+                      verificationNote: 'GPT Entry-Point Council agrees on 1:2 RR BUY.',
+                      riskAdvisory: 'Respect 2643 invalidation.',
+                    }),
+                  },
+                },
+              ],
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
+
+        if (target.startsWith('https://xaus.com/api/v1/spot')) {
+          return new Response(JSON.stringify({ spot_usd_oz: 2652.0, stale: false }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+
+        if (target.startsWith('https://scanner.tradingview.com/')) {
+          return new Response(
+            JSON.stringify({ data: [{ s: 'OANDA:XAUUSD', d: [2652, 2645, 2660, 2640, 0.2, 5.0] }] }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
+
+        if (target.includes('/ai/v1/chat/completions')) {
+          const parsedBody = JSON.parse(String(init?.body || '{}')) as { model?: string };
+          const model = parsedBody.model || '';
+          if (model === '@cf/google/gemma-4-26b-a4b-it') {
+            return new Response(
+              JSON.stringify({
+                choices: [
+                  {
+                    message: {
+                      content: [
+                        { type: 'thinking', text: 'Inspecting charts...' },
+                        {
+                          type: 'text',
+                          text: JSON.stringify({
+                            finalDecision: 'BUY',
+                            marketDirection: 'Bullish continuation',
+                            chartInspections: [
+                              {
+                                timeframeSlot: '1H',
+                                isFinancialChart: true,
+                                detectedSymbol: 'XAUUSD',
+                                isXauusdOrGold: true,
+                                detectedTimeframe: '1H',
+                                matchesSelectedSlot: true,
+                                isReadable: true,
+                                priceAxisVisible: true,
+                                timeAxisVisible: true,
+                                visibleIndicators: [],
+                                appearsIncompleteOrStale: false,
+                                extractedCurrentPrice: 2652,
+                                notes: 'Readable',
+                              },
+                            ],
+                            analysis1H: {
+                              mainTrend: 'Bullish',
+                              marketStructure: 'HH/HL',
+                              importantLevels: '2640-2675',
+                              technicalObservations: 'Clean order flow',
+                            },
+                            analysis15M: {
+                              marketStructure: 'BOS',
+                              liquidity: 'SSL swept',
+                              bosChochMss: 'BOS 2650',
+                              fvgOrderBlocks: 'FVG 2648-2652',
+                              importantLevels: '2646 / 2668',
+                            },
+                            analysis5M: {
+                              entryConfirmation: 'Bullish engulfing',
+                              candlestickConfirmation: 'Rejection wick',
+                              entryZone: '2650-2652',
+                              setupValidity: 'Valid',
+                            },
+                            tradingPlan: {
+                              entryZone: '2650-2652',
+                              entryPrice: 2651,
+                              stopLoss: 2643,
+                              takeProfit1: 2667,
+                              takeProfit2: 2675,
+                              takeProfit3: 2683,
+                              entryTimeframe: '5M',
+                              invalidationLevel: '2642',
+                              invalidationPrice: 2642,
+                              plannedVsCurrentNote: 'Aligned',
+                            },
+                            scores: {
+                              priceAction: 8,
+                              marketStructure: 8,
+                              volume: null,
+                              candlestickConfirmation: 8,
+                              multiTimeframeAlignment: 9,
+                              fundamentalContext: null,
+                              explanations: {
+                                priceAction: 'Strong',
+                                marketStructure: 'Aligned',
+                                volume: 'N/A',
+                                candlestickConfirmation: 'Engulfing',
+                                multiTimeframeAlignment: 'Aligned',
+                                fundamentalContext: 'N/A',
+                              },
+                            },
+                            fundamentalContext: {
+                              relevantEvents: 'Unavailable',
+                              newsImpact: 'N/A',
+                              usdContext: 'Neutral',
+                              riskConditions: 'Normal',
+                            },
+                            setupInvalidation: 'Close below 2643',
+                            detailedExplanation: {
+                              decisionReason: '1H/15M/5M aligned',
+                              supportingConfirmations: 'FVG + sweep',
+                              timeframeAlignment: 'Aligned',
+                              invalidationConditions: 'Below 2643',
+                              priceProximityCheck: 'Spot aligned',
+                            },
+                          }),
+                        },
+                      ],
+                    },
+                  },
+                ],
+              }),
+              { status: 200, headers: { 'Content-Type': 'application/json' } }
+            );
+          }
+
+          return new Response(
+            JSON.stringify({
+              choices: [
+                {
+                  message: {
+                    content: JSON.stringify({
+                      stance: 'APPROVE',
+                      confidence: 86,
+                      summary: `Council member ${model} approves setup.`,
+                      keyRisk: 'None',
+                    }),
+                  },
+                },
+              ],
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
+
+        return new Response('Unavailable', { status: 503 });
+      }) as typeof fetch;
+
+      const analyzeRes = await originalFetch(`${baseUrl}/api/analyze`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-client-id': 'fallback-order-client' },
+        body: JSON.stringify({
+          language: 'fa',
+          charts: [
+            { timeframe: '1H', fileName: '1h.png', mimeType: 'image/png', sizeBytes: 120, base64: tinyPngBase64 },
+            { timeframe: '15M', fileName: '15m.png', mimeType: 'image/png', sizeBytes: 120, base64: tinyPngBase64 },
+            { timeframe: '5M', fileName: '5m.png', mimeType: 'image/png', sizeBytes: 120, base64: tinyPngBase64 },
+          ],
+        }),
+      });
+      assert.equal(analyzeRes.status, 200);
+      const events = (await analyzeRes.text())
+        .split('\n')
+        .map((l) => l.trim())
+        .filter(Boolean)
+        .map((l) =>
+          JSON.parse(l) as {
+            type: string;
+            stage?: number;
+            stageKey?: string;
+            report?: {
+              decision: string;
+              visionProvider?: string;
+              detailedExplanation?: { supportingConfirmations: string };
+              aiCouncil?: { verdicts: Array<{ provider: string }> };
+            };
+          }
+        );
+
+      const stageKeys = events.filter((e) => e.type === 'stage').map((e) => e.stageKey);
+      const evalIdx = stageKeys.indexOf('evaluating_confirmations');
+      const entryIdx = stageKeys.indexOf('finding_5m_entry');
+      assert.ok(evalIdx >= 0 && entryIdx > evalIdx, `Expected finding_5m_entry after evaluating_confirmations, got: ${stageKeys.join(' -> ')}`);
+
+      // Should break immediately on first 403 without looping all 3 Gemini models
+      assert.equal(geminiCalls, 1);
+      assert.equal(openaiVisionCalled, false, 'GPT must never be used for chart Vision outside council');
+      assert.equal(openaiCouncilCalled, true, 'Working GPT must participate inside Entry-Point Council');
+
+      const completeEvt = events.find((e) => e.type === 'complete');
+      assert.ok(completeEvt?.report);
+      assert.equal(completeEvt.report.decision, 'BUY');
+      assert.equal(completeEvt.report.visionProvider, '@cf/google/gemma-4-26b-a4b-it');
+      assert.ok(
+        completeEvt.report.aiCouncil?.verdicts.some((v) => v.provider === 'GPT'),
+        'Expected GPT verdict inside aiCouncil'
+      );
+      assert.ok(
+        !/Second-Opinion|تاییدیه دوگانه/i.test(
+          completeEvt.report.detailedExplanation?.supportingConfirmations || ''
+        ),
+        'Must not emit standalone GPT second-opinion note outside council'
+      );
+    });
+  } finally {
+    globalThis.fetch = originalFetch;
+    clearGeminiCooldownsForTests();
+    clearGptCooldownsForTests();
+    for (const k of envKeys) {
+      if (savedEnv[k] === undefined) delete process.env[k];
+      else process.env[k] = savedEnv[k];
+    }
+  }
+});
+
+test('/api/analyze surfaces Cloudflare error cleanly (not Gemini auth) if free models also fail, and never calls GPT on NO TRADE', async () => {
+  const envKeys = [
+    'GEMINI_API_KEY',
+    'GEMINI_API_KEYS',
+    'OPENAI_API_KEY',
+    'CLOUDFLARE_ACCOUNT_ID',
+    'CLOUDFLARE_API_TOKEN',
+  ] as const;
+  const savedEnv = Object.fromEntries(envKeys.map((k) => [k, process.env[k]]));
+  const originalFetch = globalThis.fetch;
+  const { clearGeminiCooldownsForTests, markGeminiKeyAuthBlocked } = await import(
+    '../../server/geminiPool.ts'
+  );
+
+  for (const k of envKeys) delete process.env[k];
+  clearGeminiCooldownsForTests();
+  process.env.GEMINI_API_KEY = 'pre-blocked-gemini-key';
+  markGeminiKeyAuthBlocked('pre-blocked-gemini-key', 'auth');
+  process.env.OPENAI_API_KEY = 'sk-should-not-run-on-no-trade';
+  process.env.CLOUDFLARE_ACCOUNT_ID = 'cf-acct-err';
+  process.env.CLOUDFLARE_API_TOKEN = 'cf-tok-err';
+
+  const tinyPngBase64 =
+    'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO2nX4oAAAAASUVORK5CYII=';
+
+  let gptCalls = 0;
+
+  try {
+    await withServer(async (baseUrl) => {
+      globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+        const target =
+          typeof input === 'string'
+            ? input
+            : input instanceof URL
+              ? input.toString()
+              : input.url;
+
+        if (target.startsWith('http://127.0.0.1:')) return originalFetch(input, init);
+        if (target.startsWith('https://api.openai.com/')) {
+          gptCalls += 1;
+          return new Response('{}', { status: 200 });
+        }
+        if (target.startsWith('https://xaus.com/api/v1/spot')) {
+          return new Response(JSON.stringify({ spot_usd_oz: 2650, stale: false }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        if (target.startsWith('https://scanner.tradingview.com/')) {
+          return new Response(
+            JSON.stringify({ data: [{ s: 'OANDA:XAUUSD', d: [2650, 2645, 2660, 2640, 0.2, 5.0] }] }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
+        if (target.includes('/ai/v1/chat/completions') || target.includes('/ai/run/')) {
+          return new Response('Worker model capacity exceeded', { status: 503 });
+        }
+        return new Response('Unavailable', { status: 503 });
+      }) as typeof fetch;
+
+      const res = await originalFetch(`${baseUrl}/api/analyze`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-client-id': 'cf-error-client' },
+        body: JSON.stringify({
+          language: 'fa',
+          charts: [
+            { timeframe: '1H', fileName: '1h.png', mimeType: 'image/png', sizeBytes: 120, base64: tinyPngBase64 },
+            { timeframe: '15M', fileName: '15m.png', mimeType: 'image/png', sizeBytes: 120, base64: tinyPngBase64 },
+            { timeframe: '5M', fileName: '5m.png', mimeType: 'image/png', sizeBytes: 120, base64: tinyPngBase64 },
+          ],
+        }),
+      });
+      assert.equal(res.status, 200);
+      const events = (await res.text())
+        .split('\n')
+        .map((l) => l.trim())
+        .filter(Boolean)
+        .map((l) => JSON.parse(l) as { type: string; error?: string; errorCode?: string });
+      const errEvt = events.find((e) => e.type === 'error');
+      assert.ok(errEvt);
+      assert.equal(errEvt.errorCode, 'CLOUDFLARE_AI_ERROR');
+      assert.match(errEvt.error || '', /Cloudflare/i);
+      assert.ok(!/GEMINI_API_KEY/i.test(errEvt.error || ''), 'Must NOT mask Cloudflare failure with GEMINI_API_KEY error');
+      assert.equal(gptCalls, 0);
+    });
+  } finally {
+    globalThis.fetch = originalFetch;
+    clearGeminiCooldownsForTests();
+    for (const k of envKeys) {
+      if (savedEnv[k] === undefined) delete process.env[k];
+      else process.env[k] = savedEnv[k];
+    }
+  }
+});
+
