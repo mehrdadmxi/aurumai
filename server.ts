@@ -504,6 +504,11 @@ export async function createExpressApp(options?: { mountVite?: boolean }) {
 
   app.use(express.json({ limit: '48mb' }));
 
+  app.use('/api', (_req, res, next) => {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+    next();
+  });
+
   // Health Check
   app.get('/api/health', (_req, res) => {
     res.json({
@@ -514,13 +519,17 @@ export async function createExpressApp(options?: { mountVite?: boolean }) {
   });
 
   // Live GoldAPI Reference Price
-  app.get('/api/market/gold', throttleMiddleware(30, 60_000), async (req, res) => {
-    const forceRefresh = req.query.refresh === '1';
-    const data = await fetchGoldReferencePrice(forceRefresh);
-    res.json({
-      market: data,
-      sessionTicks: getSessionGoldTicks(),
-    });
+  app.get('/api/market/gold', throttleMiddleware(30, 60_000), async (req, res, next) => {
+    try {
+      const forceRefresh = req.query.refresh === '1';
+      const data = await fetchGoldReferencePrice(forceRefresh);
+      res.json({
+        market: data,
+        sessionTicks: getSessionGoldTicks(),
+      });
+    } catch (err) {
+      next(err);
+    }
   });
 
   // Apify TradingView XAUUSD Status
@@ -529,11 +538,15 @@ export async function createExpressApp(options?: { mountVite?: boolean }) {
   });
 
   // Economic News Adapter
-  app.get('/api/news', throttleMiddleware(20, 60_000), async (req, res) => {
-    const lang: Language = req.query.lang === 'en' ? 'en' : 'fa';
-    const forceRefresh = req.query.refresh === '1';
-    const feed = await fetchMacroGoldNews(lang, forceRefresh);
-    res.json(feed);
+  app.get('/api/news', throttleMiddleware(20, 60_000), async (req, res, next) => {
+    try {
+      const lang: Language = req.query.lang === 'en' ? 'en' : 'fa';
+      const forceRefresh = req.query.refresh === '1';
+      const feed = await fetchMacroGoldNews(lang, forceRefresh);
+      res.json(feed);
+    } catch (err) {
+      next(err);
+    }
   });
 
   // Quota & Subscription Status
@@ -805,14 +818,22 @@ export async function createExpressApp(options?: { mountVite?: boolean }) {
     res.json({ ok: true, config: runtimeStore.config });
   });
 
-  app.post('/api/admin/apify/sync', adminGuard, async (_req, res) => {
-    const status = await runApifySupplementarySync();
-    res.json(status);
+  app.post('/api/admin/apify/sync', adminGuard, async (_req, res, next) => {
+    try {
+      const status = await runApifySupplementarySync();
+      res.json(status);
+    } catch (err) {
+      next(err);
+    }
   });
 
-  app.post('/api/admin/apis/check', adminGuard, throttleMiddleware(10, 60_000), async (_req, res) => {
-    const report = await runLiveApiDiagnostics();
-    res.json(report);
+  app.post('/api/admin/apis/check', adminGuard, throttleMiddleware(10, 60_000), async (_req, res, next) => {
+    try {
+      const report = await runLiveApiDiagnostics();
+      res.json(report);
+    } catch (err) {
+      next(err);
+    }
   });
 
   app.post('/api/admin/apify/urls', adminGuard, (req, res) => {

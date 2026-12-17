@@ -43,6 +43,7 @@ function jsonResponse(payload: unknown, status = 200, extraHeaders?: Record<stri
     status,
     headers: {
       'Content-Type': 'application/json; charset=utf-8',
+      'Cache-Control': 'no-store, no-cache, must-revalidate',
       'Cross-Origin-Opener-Policy': 'same-origin-allow-popups',
       ...(extraHeaders || {}),
     },

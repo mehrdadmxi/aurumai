@@ -25,6 +25,7 @@ import {
   updateUserLanguagePreference,
 } from './lib/firebase.ts';
 import { formatFirebaseAuthError } from './lib/firebaseAuthError.ts';
+import { fetchGoldMarketWithFallback } from './lib/goldFallback.ts';
 import { extractErrorDiagnostics } from './lib/retry.ts';
 import { formatReportAsText } from './lib/reportFormatter.ts';
 import {
@@ -82,6 +83,10 @@ export default function App() {
 
   const languageRef = useRef<Language>(language);
   languageRef.current = language;
+  const marketRef = useRef<GoldMarketData | null>(market);
+  marketRef.current = market;
+  const sessionTicksRef = useRef<Array<{ time: string; price: number }>>(sessionTicks);
+  sessionTicksRef.current = sessionTicks;
   const syncInFlightRef = useRef<{ uid: string; promise: Promise<AppUser> } | null>(null);
   const mountedRef = useRef(true);
 
@@ -339,53 +344,31 @@ export default function App() {
   const fetchGold = useCallback(async (forceRefresh = false) => {
     setMarketLoading(true);
     try {
-      const res = await fetch(`/api/market/gold${forceRefresh ? '?refresh=1' : ''}`);
-      const ct = res.headers.get('content-type') || '';
-      if (res.ok && ct.includes('application/json')) {
-        const data = (await res.json()) as {
-          market: GoldMarketData;
-          sessionTicks: Array<{ time: string; price: number }>;
-        };
-        setMarket(data.market);
-        setSessionTicks(data.sessionTicks || []);
-      } else if (ct.includes('text/html')) {
-        setMarket((prev) =>
-          prev || {
-            symbol: 'XAUUSD',
-            price: null,
-            prevClose: null,
-            open: null,
-            high: null,
-            low: null,
-            change: null,
-            changePercent: null,
-            bid: null,
-            ask: null,
-            timestamp: null,
-            fetchedAt: null,
-            source: 'GoldAPI (goldapi.io)',
-            isCached: false,
-            isStale: true,
-            status: 'error',
-            error:
-              languageRef.current === 'fa'
-                ? 'پاسخ API قیمت طلا دریافت نشد. لطفاً وضعیت سرور برنامه را بررسی کنید.'
-                : 'Gold market API endpoint returned HTML instead of JSON. Please check server status.',
-            disclaimer:
-              'GoldAPI spot price is a reference market price and not the exact executable price of every broker.',
-          }
-        );
+      const result = await fetchGoldMarketWithFallback({
+        forceRefresh,
+        language: languageRef.current,
+        previousMarket: marketRef.current,
+        previousTicks: sessionTicksRef.current,
+      });
+      if (result && mountedRef.current) {
+        setMarket(result.market);
+        setSessionTicks(result.sessionTicks || []);
       }
     } catch {
       // keep previous cached market state
     } finally {
-      setMarketLoading(false);
+      if (mountedRef.current) {
+        setMarketLoading(false);
+      }
     }
   }, []);
 
   const fetchApify = useCallback(async () => {
     try {
-      const res = await fetch('/api/market/apify');
+      const res = await fetch('/api/market/apify', {
+        headers: { Accept: 'application/json' },
+        cache: 'no-store',
+      });
       const ct = res.headers.get('content-type') || '';
       if (res.ok && ct.includes('application/json')) {
         setApify((await res.json()) as ApifyStatusPayload);
@@ -400,13 +383,26 @@ export default function App() {
       setNewsLoading(true);
       try {
         const lang = targetLang || language;
-        const query = new URLSearchParams({ lang });
-        if (forceRefresh) query.set('refresh', '1');
-        const res = await fetch(`/api/news?${query.toString()}`);
-        const ct = res.headers.get('content-type') || '';
-        if (res.ok && ct.includes('application/json')) {
-          setNews((await res.json()) as NewsFeedState);
-        } else if (ct.includes('text/html')) {
+        let lastHtml = false;
+        for (let attempt = 0; attempt < 2; attempt += 1) {
+          const query = new URLSearchParams({ lang });
+          if (forceRefresh) query.set('refresh', '1');
+          if (attempt > 0) query.set('_cb', String(Date.now()));
+          const res = await fetch(`/api/news?${query.toString()}`, {
+            headers: { Accept: 'application/json' },
+            cache: 'no-store',
+          });
+          const ct = (res.headers.get('content-type') || '').toLowerCase();
+          if (res.ok && ct.includes('application/json')) {
+            setNews((await res.json()) as NewsFeedState);
+            return;
+          }
+          lastHtml = ct.includes('text/html');
+          if (attempt === 0) {
+            await new Promise((resolve) => setTimeout(resolve, 300));
+          }
+        }
+        if (lastHtml) {
           setNews({
             providerConfigured: true,
             providerName: 'NewsAPI',

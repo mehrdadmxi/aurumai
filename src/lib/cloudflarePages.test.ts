@@ -27,6 +27,7 @@ test('Cloudflare Pages /api/* function serves health, subscription, GPT status, 
   assert.equal(health.ok, true);
   assert.equal(health.runtime, 'cloudflare-pages');
   assert.equal(healthRes.headers.get('cross-origin-opener-policy'), 'same-origin-allow-popups');
+  assert.match(healthRes.headers.get('cache-control') || '', /no-store/);
 
   const subRes = await onApiRequest(
     createContext('https://aurum.pages.dev/api/subscription/status', {
