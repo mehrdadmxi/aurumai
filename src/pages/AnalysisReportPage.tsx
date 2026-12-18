@@ -250,6 +250,29 @@ export function AnalysisReportPage({
         </div>
       </section>
 
+      {report.decision === 'NO TRADE' && (
+        <section
+          data-testid="no-trade-reason-card"
+          aria-label={t.noTradeBannerTitle}
+          className="rounded-xl border border-amber-500/40 bg-amber-950/25 p-5 space-y-3"
+        >
+          <div className="flex items-center gap-2.5 text-amber-300">
+            <AlertTriangle className="w-5 h-5 shrink-0" />
+            <h2 className="text-sm sm:text-base font-bold">{t.noTradeBannerTitle}</h2>
+          </div>
+          <p className="text-xs sm:text-sm text-[#F5F2EB] leading-relaxed whitespace-pre-line">
+            {(report.noTradeReason || report.detailedExplanation.decisionReason || '').trim() ||
+              t.noTradeDefaultDetail}
+          </p>
+          {(report.setupInvalidation || report.analysis5M.setupValidity) && (
+            <div className="pt-2.5 border-t border-amber-500/20 text-xs text-amber-200/90 leading-relaxed">
+              <strong className="text-amber-300">{t.noTradeWaitCondition} </strong>
+              <span>{report.setupInvalidation || report.analysis5M.setupValidity}</span>
+            </div>
+          )}
+        </section>
+      )}
+
       {/* 13 Structured Result Cards */}
       {/* Cards 1-4: Market Direction & Timeframes */}
       <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
@@ -667,6 +690,30 @@ export function AnalysisReportPage({
                       </span>
                     </div>
                     <p className="text-xs text-[#F5F2EB] leading-relaxed pt-1">{v.summary}</p>
+                    {(v.recommendedEntry != null ||
+                      v.recommendedStopLoss != null ||
+                      v.recommendedTakeProfit != null) && (
+                      <div className="grid grid-cols-3 gap-1.5 pt-2">
+                        <div className="rounded-lg bg-white/[0.04] border border-white/10 px-2 py-1.5 text-center">
+                          <div className="text-[10px] text-[#9A9891]">{t.council.recEntry}</div>
+                          <div dir="ltr" className="text-xs font-mono-num font-semibold text-[#F3E5AB]">
+                            {v.recommendedEntry != null ? `$${v.recommendedEntry.toFixed(2)}` : '—'}
+                          </div>
+                        </div>
+                        <div className="rounded-lg bg-rose-950/20 border border-rose-500/20 px-2 py-1.5 text-center">
+                          <div className="text-[10px] text-rose-300/80">{t.council.recSl}</div>
+                          <div dir="ltr" className="text-xs font-mono-num font-semibold text-rose-300">
+                            {v.recommendedStopLoss != null ? `$${v.recommendedStopLoss.toFixed(2)}` : '—'}
+                          </div>
+                        </div>
+                        <div className="rounded-lg bg-emerald-950/20 border border-emerald-500/20 px-2 py-1.5 text-center">
+                          <div className="text-[10px] text-emerald-300/80">{t.council.recTp}</div>
+                          <div dir="ltr" className="text-xs font-mono-num font-semibold text-emerald-300">
+                            {v.recommendedTakeProfit != null ? `$${v.recommendedTakeProfit.toFixed(2)}` : '—'}
+                          </div>
+                        </div>
+                      </div>
+                    )}
                   </div>
 
                   <div className="pt-2.5 border-t border-white/10 space-y-1 text-[11px]">

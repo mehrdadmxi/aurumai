@@ -195,6 +195,9 @@ export interface AiCouncilMemberVerdict {
   confidence: number;
   summary: string;
   keyRisk: string;
+  recommendedEntry?: number | null;
+  recommendedStopLoss?: number | null;
+  recommendedTakeProfit?: number | null;
   latencyMs?: number;
 }
 
@@ -230,6 +233,7 @@ export interface AnalysisReport {
   goldReferencePrice: number | null;
   goldDataFreshness: 'live' | 'cached' | 'unavailable';
   decision: SignalDecision;
+  noTradeReason?: string;
   signalStatus: SignalStatus;
   marketDirection: string;
   chartInspections: ChartInspectionResult[];

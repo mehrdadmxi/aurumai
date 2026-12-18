@@ -5,6 +5,30 @@ export function formatReportAsText(report: AnalysisReport): string {
   const scoreVal = (v: number | null) => (v === null ? 'N/A' : `${v}/10`);
   const numVal = (v: number | null) => (v === null ? 'N/A' : v.toFixed(2));
 
+  const fmtLevelsFa = (v: {
+    recommendedEntry?: number | null;
+    recommendedStopLoss?: number | null;
+    recommendedTakeProfit?: number | null;
+  }) => {
+    const parts: string[] = [];
+    if (v.recommendedEntry != null) parts.push(`ورود: ${numVal(v.recommendedEntry)}`);
+    if (v.recommendedStopLoss != null) parts.push(`استاپ: ${numVal(v.recommendedStopLoss)}`);
+    if (v.recommendedTakeProfit != null) parts.push(`خروج: ${numVal(v.recommendedTakeProfit)}`);
+    return parts.length > 0 ? ` [${parts.join(' | ')}]` : '';
+  };
+
+  const fmtLevelsEn = (v: {
+    recommendedEntry?: number | null;
+    recommendedStopLoss?: number | null;
+    recommendedTakeProfit?: number | null;
+  }) => {
+    const parts: string[] = [];
+    if (v.recommendedEntry != null) parts.push(`Entry: ${numVal(v.recommendedEntry)}`);
+    if (v.recommendedStopLoss != null) parts.push(`SL: ${numVal(v.recommendedStopLoss)}`);
+    if (v.recommendedTakeProfit != null) parts.push(`Exit: ${numVal(v.recommendedTakeProfit)}`);
+    return parts.length > 0 ? ` [${parts.join(' | ')}]` : '';
+  };
+
   const councilLinesFa =
     report.aiCouncil && report.aiCouncil.verdicts.length > 0
       ? [
@@ -14,7 +38,7 @@ export function formatReportAsText(report: AnalysisReport): string {
           report.aiCouncil.synthesisNoteFa,
           ...report.aiCouncil.verdicts.map(
             (v) =>
-              `• ${v.displayName} [${v.stance} · ${v.confidence}%]: ${v.summary}${
+              `• ${v.displayName} [${v.stance} · ${v.confidence}%]: ${v.summary}${fmtLevelsFa(v)}${
                 v.keyRisk ? ` (ریسک: ${v.keyRisk})` : ''
               }`
           ),
@@ -30,17 +54,23 @@ export function formatReportAsText(report: AnalysisReport): string {
           report.aiCouncil.synthesisNoteEn,
           ...report.aiCouncil.verdicts.map(
             (v) =>
-              `• ${v.displayName} [${v.stance} · ${v.confidence}%]: ${v.summary}${
+              `• ${v.displayName} [${v.stance} · ${v.confidence}%]: ${v.summary}${fmtLevelsEn(v)}${
                 v.keyRisk ? ` (Risk: ${v.keyRisk})` : ''
               }`
           ),
         ]
       : [];
 
+  const resolvedNoTradeReason =
+    report.decision === 'NO TRADE'
+      ? (report.noTradeReason || report.detailedExplanation.decisionReason || '').trim()
+      : '';
+
   if (isFa) {
     return [
       `=== گزارش تحلیل Aurum AI (XAUUSD) ===`,
       `تصمیم نهایی: ${report.decision}`,
+      ...(resolvedNoTradeReason ? [`علت عدم معامله: ${resolvedNoTradeReason}`] : []),
       `تاریخ تحلیل: ${new Date(report.createdAt).toLocaleString('fa-IR')}`,
       `قیمت مرجع GoldAPI: ${report.goldReferencePrice !== null ? `$${report.goldReferencePrice}` : 'در دسترس نیست'} (${report.goldDataFreshness})`,
       `جهت کلی بازار: ${report.marketDirection}`,
@@ -72,6 +102,7 @@ export function formatReportAsText(report: AnalysisReport): string {
   return [
     `=== AURUM AI XAUUSD ANALYSIS REPORT ===`,
     `FINAL DECISION: ${report.decision}`,
+    ...(resolvedNoTradeReason ? [`NO-TRADE REASON: ${resolvedNoTradeReason}`] : []),
     `Timestamp: ${new Date(report.createdAt).toISOString()}`,
     `GoldAPI Reference Price: ${report.goldReferencePrice !== null ? `$${report.goldReferencePrice}` : 'UNAVAILABLE'} (${report.goldDataFreshness})`,
     `Market Direction: ${report.marketDirection}`,

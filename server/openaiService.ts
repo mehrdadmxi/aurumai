@@ -1,5 +1,8 @@
 import type { Language, NewsItem, TimeframeSlot } from '../src/types.ts';
-import { extractJsonObjectFromModelText } from '../src/lib/aiCouncil.ts';
+import {
+  extractJsonObjectFromModelText,
+  parseOptionalPriceLevel,
+} from '../src/lib/aiCouncil.ts';
 import {
   isExperientialLabsApiKey,
   isFreeAiApiKey,
@@ -864,22 +867,28 @@ export async function reviewAnalysisWithGpt(params: {
   alignmentConfirmed: boolean;
   verificationNote: string;
   riskAdvisory: string;
+  recommendedEntry?: number | null;
+  recommendedStopLoss?: number | null;
+  recommendedTakeProfit?: number | null;
 }> {
   const langRule =
     params.language === 'fa'
-      ? 'Write verificationNote and riskAdvisory concisely in professional Persian (Farsi) trading terminology.'
-      : 'Write verificationNote and riskAdvisory concisely in institutional English trading terminology.';
+      ? 'Write verificationNote and riskAdvisory concisely in professional Persian (Farsi) trading terminology, integrating BOTH technical structure and fundamental news impact to verify/optimize the best Entry, Stop Loss, and Take Profit.'
+      : 'Write verificationNote and riskAdvisory concisely in institutional English trading terminology, integrating BOTH technical structure and fundamental news impact to verify/optimize the best Entry, Stop Loss, and Take Profit.';
 
   const parsed = await callGptChatJson<{
     alignmentConfirmed?: boolean;
     verificationNote?: string;
     riskAdvisory?: string;
+    recommendedEntry?: unknown;
+    recommendedStopLoss?: unknown;
+    recommendedTakeProfit?: unknown;
   }>({
     messages: [
       {
         role: 'system',
         content:
-          'You are a senior XAUUSD institutional risk manager performing a fast second-opinion cross-check on a multi-timeframe SMC trade plan. Return ONLY valid JSON with keys: alignmentConfirmed (boolean), verificationNote (string), riskAdvisory (string).',
+          'You are a senior XAUUSD institutional Technical + Fundamental Strategist and Risk Specialist. Based on the multi-timeframe technical structure and macroeconomic news context, verify or refine the optimal Entry, Stop Loss, and Take Profit (Exit) levels. Return ONLY valid JSON with keys: alignmentConfirmed (boolean), verificationNote (string covering technical+fundamental alignment and optimal Entry/SL/TP), riskAdvisory (string), recommendedEntry (number or null), recommendedStopLoss (number or null), recommendedTakeProfit (number or null).',
       },
       {
         role: 'user',
@@ -887,24 +896,31 @@ export async function reviewAnalysisWithGpt(params: {
 Trade Plan to Cross-Check:
 - Decision: ${params.decision}
 - Direction Summary: ${params.marketDirection}
-- Entry: ${params.entryPrice ?? 'N/A'}, SL: ${params.stopLoss ?? 'N/A'}, TP1: ${params.takeProfit1 ?? 'N/A'}, RR: ${params.rrRatio ? params.rrRatio.toFixed(2) : 'N/A'}
+- Proposed Entry: ${params.entryPrice ?? 'N/A'}, SL: ${params.stopLoss ?? 'N/A'}, TP1: ${params.takeProfit1 ?? 'N/A'}, RR: ${params.rrRatio ? params.rrRatio.toFixed(2) : 'N/A'}
 - GoldAPI Reference: ${params.goldReferencePrice ?? 'Unavailable'}
-- Multi-Timeframe Context: ${params.timeframeSummary}
-- Macro News Context: ${params.newsSummary}`,
+- Multi-Timeframe Technical Context: ${params.timeframeSummary}
+- Macro & Fundamental News Context: ${params.newsSummary}`,
       },
     ],
     timeoutMs: 9_000,
     temperature: 0.2,
-    maxTokens: 450,
+    maxTokens: 520,
     includeProviders: params.includeProviders,
     excludeProviders: params.excludeProviders,
     callbacks: params.callbacks,
   });
 
+  const recommendedEntry = parseOptionalPriceLevel(parsed.recommendedEntry);
+  const recommendedStopLoss = parseOptionalPriceLevel(parsed.recommendedStopLoss);
+  const recommendedTakeProfit = parseOptionalPriceLevel(parsed.recommendedTakeProfit);
+
   return {
     alignmentConfirmed: Boolean(parsed.alignmentConfirmed),
     verificationNote: String(parsed.verificationNote || '').trim(),
     riskAdvisory: String(parsed.riskAdvisory || '').trim(),
+    ...(recommendedEntry !== null ? { recommendedEntry } : {}),
+    ...(recommendedStopLoss !== null ? { recommendedStopLoss } : {}),
+    ...(recommendedTakeProfit !== null ? { recommendedTakeProfit } : {}),
   };
 }
 

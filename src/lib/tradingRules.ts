@@ -341,6 +341,84 @@ export function evaluateSignalValidity(params: {
   };
 }
 
+export function localizeValidationOverrides(reasons: string[], language: 'fa' | 'en'): string[] {
+  if (language !== 'fa') return reasons;
+
+  return reasons.map((reason) => {
+    const trimmed = reason.trim();
+
+    let match = trimmed.match(/^Slot (1H|15M|5M): Uploaded image was not recognized as a financial chart\.$/i);
+    if (match) {
+      return `چارت ${match[1]}: تصویر آپلودشده به‌عنوان نمودار قیمت مالی معتبر تشخیص داده نشد.`;
+    }
+
+    match = trimmed.match(/^Slot (1H|15M|5M): Chart image has no readable price axis\.$/i);
+    if (match) {
+      return `چارت ${match[1]}: محور قیمت روی تصویر واضح و قابل خواندن نیست.`;
+    }
+
+    match = trimmed.match(/^Slot (1H|15M|5M): Detected symbol \(([^)]+)\) is not XAUUSD \/ Gold\.$/i);
+    if (match) {
+      return `چارت ${match[1]}: نماد تشخیص‌داده‌شده (${match[2]}) مربوط به طلا (XAUUSD) نیست.`;
+    }
+
+    if (trimmed === 'Missing numeric Entry, Stop Loss, or Take Profit 1 price.') {
+      return 'اعداد دقیق نقطه ورود، حد ضرر یا حد سود اول روی چارت‌ها قابل استخراج نبود.';
+    }
+
+    if (trimmed === 'Stop Loss cannot equal Entry price.') {
+      return 'حد ضرر (Stop Loss) نمی‌تواند برابر با قیمت ورود باشد.';
+    }
+
+    if (trimmed === 'BUY setup requires Stop Loss below Entry and Take Profit above Entry.') {
+      return 'در ستاپ خرید (BUY)، حد ضرر باید پایین‌تر از نقطه ورود و حد سود بالاتر از آن باشد.';
+    }
+
+    if (trimmed === 'SELL setup requires Stop Loss above Entry and Take Profit below Entry.') {
+      return 'در ستاپ فروش (SELL)، حد ضرر باید بالاتر از نقطه ورود و حد سود پایین‌تر از آن باشد.';
+    }
+
+    if (trimmed === 'Invalid Stop Loss / Take Profit geometry.') {
+      return 'چیدمان هندسی حد ضرر و حد سود با جهت معامله سازگار نیست.';
+    }
+
+    match = trimmed.match(/^Risk-to-Reward ratio \(([^)]+)\) is below the mandatory 1:1\.5 minimum\.$/i);
+    if (match) {
+      return `نسبت ریسک به ریوارد (${match[1]}) کمتر از حداقل الزامی 1:1.5 است.`;
+    }
+
+    if (trimmed === 'BUY targets must progress upward (TP1 <= TP2 <= TP3).') {
+      return 'در معامله خرید (BUY)، سطوح حد سود باید به‌ترتیب صعودی (TP1 ≤ TP2 ≤ TP3) باشند.';
+    }
+
+    if (trimmed === 'SELL targets must progress downward (TP1 >= TP2 >= TP3).') {
+      return 'در معامله فروش (SELL)، سطوح حد سود باید به‌ترتیب نزولی (TP1 ≥ TP2 ≥ TP3) باشند.';
+    }
+
+    match = trimmed.match(/^Current GoldAPI reference price \(([^)]+)\) is already below Stop Loss \(([^)]+)\)\.$/i);
+    if (match) {
+      return `قیمت مرجع فعلی طلا (${match[1]}) هم‌اکنون پایین‌تر از حد ضرر پیشنهادی (${match[2]}) قرار دارد.`;
+    }
+
+    match = trimmed.match(/^Current GoldAPI reference price \(([^)]+)\) is already above Stop Loss \(([^)]+)\)\.$/i);
+    if (match) {
+      return `قیمت مرجع فعلی طلا (${match[1]}) هم‌اکنون بالاتر از حد ضرر پیشنهادی (${match[2]}) قرار دارد.`;
+    }
+
+    match = trimmed.match(/^Current GoldAPI reference price \(([^)]+)\) has already passed TP1 \(([^)]+)\); entry window has passed\.$/i);
+    if (match) {
+      return `قیمت مرجع فعلی طلا (${match[1]}) از حد سود اول (${match[2]}) عبور کرده و زمان ورود از دست رفته است.`;
+    }
+
+    match = trimmed.match(/^Current GoldAPI reference price \(([^)]+)\) differs by ([^%]+)% from proposed Entry \(([^)]+)\)\.$/i);
+    if (match) {
+      return `اختلاف قیمت مرجع فعلی (${match[1]}) با نقطه ورود پیشنهادی (${match[3]}) معادل ${match[2]}٪ است که از سقف مجاز فراتر رفته است.`;
+    }
+
+    return trimmed;
+  });
+}
+
 export function filterXauusdTradingViewUrls(rawInput: unknown): ApifySourceEntry[] {
   const candidates: string[] = [];
 

@@ -2842,3 +2842,267 @@ test('isGeminiModelUnsupported caches 404 model failures so follow-up runs skip 
     else process.env.GEMINI_API_KEY = prevKey;
   }
 });
+
+test('Express /api/analyze localizes NO TRADE reasons into Persian and attaches council optimal Entry/SL/TP on active signals', async () => {
+  const envKeys = [
+    'GEMINI_API_KEY',
+    'GEMINI_API_KEYS',
+    'OPENAI_API_KEY',
+    'OPENAI_API_KEYS',
+    'GENSPARK_API_KEY',
+    'EXPERIENTIALLABS_API_KEY',
+    'FREEAI_API_KEY',
+    'CLOUDFLARE_ACCOUNT_ID',
+    'CLOUDFLARE_API_TOKEN',
+  ] as const;
+  const savedEnv = Object.fromEntries(envKeys.map((k) => [k, process.env[k]]));
+  const originalFetch = globalThis.fetch;
+
+  for (const k of envKeys) delete process.env[k];
+  process.env.CLOUDFLARE_ACCOUNT_ID = 'cf-acct-notrade-test';
+  process.env.CLOUDFLARE_API_TOKEN = 'cf-token-notrade-test';
+  process.env.FREEAI_API_KEY = 'fai_test_council_key_123';
+
+  const tinyPngBase64 =
+    'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO2nX4oAAAAASUVORK5CYII=';
+
+  let scenario: 'low_rr_no_trade' | 'buy_with_council_levels' = 'low_rr_no_trade';
+  const councilPrompts: string[] = [];
+
+  try {
+    await withServer(async (baseUrl) => {
+      globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+        const target =
+          typeof input === 'string'
+            ? input
+            : input instanceof URL
+              ? input.toString()
+              : input.url;
+
+        if (target.startsWith('http://127.0.0.1:')) return originalFetch(input, init);
+
+        if (target.startsWith('https://xaus.com/api/v1/spot')) {
+          return new Response(JSON.stringify({ spot_usd_oz: 3630.0, stale: false }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        if (target.startsWith('https://scanner.tradingview.com/')) {
+          return new Response(
+            JSON.stringify({ data: [{ s: 'OANDA:XAUUSD', d: [3630, 3620, 3640, 3615, 0.2, 5.0] }] }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
+
+        if (target.includes('freeai.com/api/v1/chat/completions')) {
+          const body = String(init?.body || '');
+          councilPrompts.push(body);
+          return new Response(
+            JSON.stringify({
+              choices: [
+                {
+                  message: {
+                    content: JSON.stringify({
+                      alignmentConfirmed: true,
+                      verificationNote: 'تایید تکنیکال و فاندامنتال با نقطه ورود 3630.50 و استاپ 3622.00.',
+                      riskAdvisory: 'نوسان اخبار CPI رعایت شود.',
+                      recommendedEntry: 3630.5,
+                      recommendedStopLoss: 3622.0,
+                      recommendedTakeProfit: 3648.0,
+                    }),
+                  },
+                },
+              ],
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
+
+        if (target.includes('/ai/v1/chat/completions')) {
+          const parsedBody = JSON.parse(String(init?.body || '{}')) as { model?: string; messages?: unknown[] };
+          const model = parsedBody.model || '';
+          if (model === '@cf/google/gemma-4-26b-a4b-it') {
+            const isLowRr = scenario === 'low_rr_no_trade';
+            return new Response(
+              JSON.stringify({
+                choices: [
+                  {
+                    message: {
+                      content: JSON.stringify({
+                        finalDecision: 'BUY',
+                        marketDirection: 'بازار در آستانه مقاومت مهم قرار دارد',
+                        chartInspections: [],
+                        analysis1H: { mainTrend: 'صعودی ضعیف', marketStructure: 'نزدیک سقف', importantLevels: '3640', technicalObservations: 'فشار فروش در سقف' },
+                        analysis15M: { marketStructure: 'رنج', liquidity: 'BSL 3640', bosChochMss: 'نامشخص', fvgOrderBlocks: '3625', importantLevels: '3630' },
+                        analysis5M: { entryConfirmation: 'ضعیف', candlestickConfirmation: 'فیتیله بالا', entryZone: '3630', setupValidity: 'RR نامناسب' },
+                        tradingPlan: isLowRr
+                          ? {
+                              entryZone: '3630',
+                              entryPrice: 3630,
+                              stopLoss: 3620,
+                              takeProfit1: 3640, // RR 1.0 < 1.5 -> deterministic NO TRADE
+                              takeProfit2: 3650,
+                              takeProfit3: 3660,
+                              entryTimeframe: '5M',
+                              invalidationLevel: '3620',
+                              invalidationPrice: 3620,
+                              plannedVsCurrentNote: 'نزدیک قیمت فعلی',
+                            }
+                          : {
+                              entryZone: '3630',
+                              entryPrice: 3630,
+                              stopLoss: 3622,
+                              takeProfit1: 3646, // RR 2.0 >= 1.5 -> valid BUY
+                              takeProfit2: 3656,
+                              takeProfit3: 3668,
+                              entryTimeframe: '5M',
+                              invalidationLevel: '3622',
+                              invalidationPrice: 3622,
+                              plannedVsCurrentNote: 'نزدیک قیمت فعلی',
+                            },
+                        scores: {
+                          priceAction: 7,
+                          marketStructure: 7,
+                          volume: null,
+                          candlestickConfirmation: 7,
+                          multiTimeframeAlignment: 7,
+                          fundamentalContext: null,
+                          explanations: {
+                            priceAction: 'مناسب',
+                            marketStructure: 'سالم',
+                            volume: 'N/A',
+                            candlestickConfirmation: 'تایید کندل',
+                            multiTimeframeAlignment: 'هم‌راستا',
+                            fundamentalContext: 'N/A',
+                          },
+                        },
+                        fundamentalContext: { relevantEvents: 'N/A', newsImpact: 'N/A', usdContext: 'خنثی', riskConditions: 'نوسان عادی' },
+                        setupInvalidation: 'شکست زیر 3622 ستاپ را باطل می‌کند',
+                        detailedExplanation: {
+                          decisionReason: 'ستاپ خرید بر اساس ساختار 15M.',
+                          supportingConfirmations: 'واکنش 5M',
+                          timeframeAlignment: 'همسو',
+                          invalidationConditions: 'بسته‌شدن زیر 3622',
+                          priceProximityCheck: 'نزدیک قیمت مرجع',
+                        },
+                      }),
+                    },
+                  },
+                ],
+              }),
+              { status: 200, headers: { 'Content-Type': 'application/json' } }
+            );
+          }
+
+          councilPrompts.push(JSON.stringify(parsedBody.messages || []));
+          return new Response(
+            JSON.stringify({
+              choices: [
+                {
+                  message: {
+                    content: JSON.stringify({
+                      stance: 'APPROVE',
+                      confidence: 86,
+                      summary: 'ورود 3630 و حد سود 3648 با ساختار همخوانی دارد.',
+                      keyRisk: 'مقاومت 3645',
+                      recommendedEntry: 3630.0,
+                      recommendedStopLoss: 3622.5,
+                      recommendedTakeProfit: 3648.5,
+                    }),
+                  },
+                },
+              ],
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
+
+        return new Response('Unavailable', { status: 503 });
+      }) as typeof fetch;
+
+      // 1. Verify NO TRADE includes localized Persian reason + non-empty noTradeReason
+      const noTradeRes = await originalFetch(`${baseUrl}/api/analyze`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-client-id': 'fa-notrade-client' },
+        body: JSON.stringify({
+          language: 'fa',
+          skipGptReview: true,
+          charts: [
+            { timeframe: '1H', fileName: '1h.png', mimeType: 'image/png', sizeBytes: 120, base64: tinyPngBase64 },
+            { timeframe: '15M', fileName: '15m.png', mimeType: 'image/png', sizeBytes: 120, base64: tinyPngBase64 },
+            { timeframe: '5M', fileName: '5m.png', mimeType: 'image/png', sizeBytes: 120, base64: tinyPngBase64 },
+          ],
+        }),
+      });
+      const noTradeEvents = (await noTradeRes.text())
+        .split('\n')
+        .map((l) => l.trim())
+        .filter(Boolean)
+        .map((l) => JSON.parse(l) as { type: string; report?: { decision: string; noTradeReason?: string; detailedExplanation?: { decisionReason: string } } });
+
+      const noTradeReport = noTradeEvents.find((e) => e.type === 'complete')?.report;
+      assert.ok(noTradeReport);
+      assert.equal(noTradeReport.decision, 'NO TRADE');
+      assert.ok(noTradeReport.noTradeReason && noTradeReport.noTradeReason.length > 10);
+      assert.match(noTradeReport.noTradeReason, /نسبت ریسک به ریوارد \(1\.00\) کمتر از حداقل الزامی 1:1\.5 است/);
+      assert.match(noTradeReport.detailedExplanation?.decisionReason || '', /نسبت ریسک به ریوارد/);
+
+      // 2. Verify active BUY setup includes Technical + Fundamental + optimal Entry/SL/TP council recommendations
+      scenario = 'buy_with_council_levels';
+      const buyRes = await originalFetch(`${baseUrl}/api/analyze`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-client-id': 'fa-buy-council-client' },
+        body: JSON.stringify({
+          language: 'fa',
+          skipGptReview: true,
+          charts: [
+            { timeframe: '1H', fileName: '1h.png', mimeType: 'image/png', sizeBytes: 120, base64: tinyPngBase64 },
+            { timeframe: '15M', fileName: '15m.png', mimeType: 'image/png', sizeBytes: 120, base64: tinyPngBase64 },
+            { timeframe: '5M', fileName: '5m.png', mimeType: 'image/png', sizeBytes: 120, base64: tinyPngBase64 },
+          ],
+        }),
+      });
+      const buyEvents = (await buyRes.text())
+        .split('\n')
+        .map((l) => l.trim())
+        .filter(Boolean)
+        .map((l) =>
+          JSON.parse(l) as {
+            type: string;
+            report?: {
+              decision: string;
+              noTradeReason?: string;
+              aiCouncil?: {
+                verdicts: Array<{
+                  id: string;
+                  recommendedEntry?: number | null;
+                  recommendedStopLoss?: number | null;
+                  recommendedTakeProfit?: number | null;
+                }>;
+              };
+            };
+          }
+        );
+
+      const buyReport = buyEvents.find((e) => e.type === 'complete')?.report;
+      assert.ok(buyReport);
+      assert.equal(buyReport.decision, 'BUY');
+      assert.equal(buyReport.noTradeReason, undefined);
+      const cfVerdictWithLevels = buyReport.aiCouncil?.verdicts.find((v) => v.recommendedEntry === 3630);
+      assert.ok(cfVerdictWithLevels, 'Expected Cloudflare council verdict to carry recommendedEntry/SL/TP');
+      assert.equal(cfVerdictWithLevels?.recommendedStopLoss, 3622.5);
+      assert.equal(cfVerdictWithLevels?.recommendedTakeProfit, 3648.5);
+      assert.ok(
+        councilPrompts.some((p) => p.includes('Technical + Fundamental') && p.includes('recommendedEntry')),
+        'Expected council prompts to instruct Technical + Fundamental + optimal Entry/SL/TP output'
+      );
+    });
+  } finally {
+    globalThis.fetch = originalFetch;
+    for (const k of envKeys) {
+      if (savedEnv[k] === undefined) delete process.env[k];
+      else process.env[k] = savedEnv[k];
+    }
+  }
+});
+

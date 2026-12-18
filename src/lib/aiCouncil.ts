@@ -35,8 +35,8 @@ export const CLOUDFLARE_FREE_SPECIALIST_MODELS: readonly CloudflareSpecialistMod
     contextLabel: '256K · Vision',
     category: 'vision',
     role: 'chart_vision',
-    roleTitleFa: 'متخصص ارشد آنالیز عکس چارت و سطوح کلیدی',
-    roleTitleEn: 'Lead Multimodal Chart & Entry Zone Vision Analyst',
+    roleTitleFa: 'متخصص ارشد تکنیکال، فاندامنتال و بهینه‌سازی ورود/خروج و SL',
+    roleTitleEn: 'Lead Technical, Fundamental & Optimal Entry/SL/Exit Vision Analyst',
     priority: 1,
     supportsImages: true,
     maxImagesPerCall: 3,
@@ -48,8 +48,8 @@ export const CLOUDFLARE_FREE_SPECIALIST_MODELS: readonly CloudflareSpecialistMod
     contextLabel: '64K · Vision',
     category: 'vision',
     role: 'chart_vision',
-    roleTitleFa: 'متخصص بینایی ساختار SMC و نقدینگی روی چارت',
-    roleTitleEn: 'SMC Structure & Liquidity Chart Vision Specialist',
+    roleTitleFa: 'متخصص بینایی SMC، فاندامنتال و تعیین ورود/حد ضرر/خروج',
+    roleTitleEn: 'SMC, Macro & Precision Entry/SL/TP Chart Vision Specialist',
     priority: 2,
     supportsImages: true,
     maxImagesPerCall: 3,
@@ -61,8 +61,8 @@ export const CLOUDFLARE_FREE_SPECIALIST_MODELS: readonly CloudflareSpecialistMod
     contextLabel: '128K · Vision',
     category: 'vision',
     role: 'chart_vision',
-    roleTitleFa: 'متخصص پشتیبان تحلیل چندتایم‌فریمی چارت',
-    roleTitleEn: 'Multi-Timeframe Multimodal Chart Vision Backup',
+    roleTitleFa: 'متخصص چندتایم‌فریمی تکنیکال و فاندامنتال و یافتن نقطه ورود/خروج',
+    roleTitleEn: 'Multi-Timeframe Technical, Fundamental & Entry/SL/Exit Analyst',
     priority: 3,
     supportsImages: true,
     maxImagesPerCall: 3,
@@ -74,8 +74,8 @@ export const CLOUDFLARE_FREE_SPECIALIST_MODELS: readonly CloudflareSpecialistMod
     contextLabel: 'Vision · 9B MoE',
     category: 'vision',
     role: 'pattern_scout',
-    roleTitleFa: 'اسکوت سریع محور قیمت، کندل و الگوهای 5M',
-    roleTitleEn: 'Fast 5M Candlestick, Axis & Pattern Visual Scout',
+    roleTitleFa: 'اسکوت تکنیکال و کندل‌شناسی 5M برای بهترین نقطه ورود و استاپ',
+    roleTitleEn: '5M Price Action & Candle Scout for Optimal Entry & Stop Loss',
     priority: 4,
     supportsImages: true,
     maxImagesPerCall: 1,
@@ -87,8 +87,8 @@ export const CLOUDFLARE_FREE_SPECIALIST_MODELS: readonly CloudflareSpecialistMod
     contextLabel: '128K',
     category: 'technical_council',
     role: 'htf_strategist',
-    roleTitleFa: 'استراتژیست ارشد تایم‌فریم بالا و هم‌راستایی روند',
-    roleTitleEn: 'Senior HTF Trend & Macro Alignment Strategist',
+    roleTitleFa: 'استراتژیست ارشد تکنیکال و فاندامنتال (بهترین ورود، استاپ و خروج)',
+    roleTitleEn: 'Senior Technical & Fundamental Optimal Entry/SL/Exit Strategist',
     priority: 1,
     supportsImages: false,
     maxImagesPerCall: 0,
@@ -100,8 +100,8 @@ export const CLOUDFLARE_FREE_SPECIALIST_MODELS: readonly CloudflareSpecialistMod
     contextLabel: '128K · Reasoning',
     category: 'technical_council',
     role: 'smc_reasoning',
-    roleTitleFa: 'ممیز استدلال SMC، نقدینگی و شرایط ابطال ستاپ',
-    roleTitleEn: 'SMC Logic, Liquidity & Invalidation Reasoning Auditor',
+    roleTitleFa: 'ممیز استدلال SMC، اخبار فاندامنتال و نقاط بهینه ورود/استاپ/خروج',
+    roleTitleEn: 'SMC, Fundamental & Optimal Entry/SL/Exit Reasoning Auditor',
     priority: 2,
     supportsImages: false,
     maxImagesPerCall: 0,
@@ -113,8 +113,8 @@ export const CLOUDFLARE_FREE_SPECIALIST_MODELS: readonly CloudflareSpecialistMod
     contextLabel: '32K',
     category: 'technical_council',
     role: 'quant_rr',
-    roleTitleFa: 'تحلیلگر کمی دقت اعداد ورود، حد ضرر و نسبت RR',
-    roleTitleEn: 'Quantitative Entry / SL / TP & Risk-to-Reward Auditor',
+    roleTitleFa: 'تحلیلگر کمی دقت بهترین نقطه ورود، استاپ لاس، حد سود و نسبت RR',
+    roleTitleEn: 'Quantitative Optimal Entry, Stop Loss, Take Profit & RR Specialist',
     priority: 3,
     supportsImages: false,
     maxImagesPerCall: 0,
@@ -126,8 +126,8 @@ export const CLOUDFLARE_FREE_SPECIALIST_MODELS: readonly CloudflareSpecialistMod
     contextLabel: '128K · Fast',
     category: 'technical_council',
     role: 'fast_technical',
-    roleTitleFa: 'بازبین سریع مومنتوم، نوسانات و ریسک لحظه‌ای',
-    roleTitleEn: 'Fast Technical Momentum & Volatility Risk Reviewer',
+    roleTitleFa: 'متخصص سریع مومنتوم تکنیکال، ریسک فاندامنتال و سطوح ورود و خروج',
+    roleTitleEn: 'Fast Technical, Fundamental Risk & Entry/SL/Exit Reviewer',
     priority: 4,
     supportsImages: false,
     maxImagesPerCall: 0,
@@ -139,8 +139,8 @@ export const CLOUDFLARE_FREE_SPECIALIST_MODELS: readonly CloudflareSpecialistMod
     contextLabel: '128K',
     category: 'fast_helper',
     role: 'fast_technical',
-    roleTitleFa: 'دستیار فوق‌سریع ترجمه اخبار و خلاصه‌سازی فارسی',
-    roleTitleEn: 'Ultra-Fast News Translation & Executive Summary Helper',
+    roleTitleFa: 'دستیار فوق‌سریع ترجمه اخبار فاندامنتال و خلاصه‌سازی فارسی',
+    roleTitleEn: 'Ultra-Fast Fundamental News Translation & Executive Summary Helper',
     priority: 5,
     supportsImages: false,
     maxImagesPerCall: 0,
@@ -194,6 +194,20 @@ export function clampConfidence(raw: unknown, fallback = 70): number {
   if (!Number.isFinite(num)) return fallback;
   const normalized = num > 0 && num <= 1 ? num * 100 : num;
   return Math.max(5, Math.min(99, Math.round(normalized)));
+}
+
+export function parseOptionalPriceLevel(raw: unknown): number | null {
+  if (raw === null || raw === undefined || typeof raw === 'boolean') return null;
+  if (typeof raw === 'number') {
+    return Number.isFinite(raw) && raw > 0 ? +raw.toFixed(2) : null;
+  }
+  if (typeof raw === 'string') {
+    const cleaned = raw.trim().replace(/[$,\s]/g, '');
+    if (!cleaned || !/^\d+(?:\.\d+)?$/.test(cleaned)) return null;
+    const num = Number(cleaned);
+    return Number.isFinite(num) && num > 0 ? +num.toFixed(2) : null;
+  }
+  return null;
 }
 
 function sanitizeJsonStringsAndQuotes(raw: string): string {

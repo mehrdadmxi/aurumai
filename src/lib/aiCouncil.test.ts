@@ -7,9 +7,11 @@ import {
   clampConfidence,
   extractJsonObjectFromModelText,
   normalizeCouncilStance,
+  parseOptionalPriceLevel,
   synthesizeAiCouncilVerdicts,
 } from './aiCouncil.ts';
-import type { AiCouncilMemberVerdict } from '../types.ts';
+import { formatReportAsText } from './reportFormatter.ts';
+import type { AiCouncilMemberVerdict, AnalysisReport } from '../types.ts';
 
 test('CLOUDFLARE_FREE_SPECIALIST_MODELS maps all 9 screenshot models into distinct roles', () => {
   assert.equal(CLOUDFLARE_FREE_SPECIALIST_MODELS.length, 9);
@@ -165,4 +167,119 @@ test('extractJsonObjectFromModelText repairs missing commas, unescaped quotes, t
   assert.equal((recovered2.tradingPlan as { entryPrice?: number }).entryPrice, 3632);
   assert.equal((recovered2.tradingPlan as { takeProfit1?: number }).takeProfit1, 3648);
 });
+
+test('parseOptionalPriceLevel and formatReportAsText handle optimal council levels and NO TRADE rationale', () => {
+  assert.equal(parseOptionalPriceLevel(3632.556), 3632.56);
+  assert.equal(parseOptionalPriceLevel('$3,640.5'), 3640.5);
+  assert.equal(parseOptionalPriceLevel('N/A'), null);
+  assert.equal(parseOptionalPriceLevel(0), null);
+  assert.equal(parseOptionalPriceLevel(-10), null);
+  assert.equal(parseOptionalPriceLevel(null), null);
+
+  const sampleNoTrade: AnalysisReport = {
+    id: 'test-notrade-1',
+    symbol: 'XAUUSD',
+    language: 'fa',
+    createdAt: '2026-12-18T08:00:00.000Z',
+    analysisStatus: 'completed',
+    goldReferencePrice: 3635,
+    goldDataFreshness: 'live',
+    decision: 'NO TRADE',
+    noTradeReason: 'بازار در محدوده رنج است و تاییدیه ورود در 5M ثبت نشد.',
+    signalStatus: 'UNVERIFIED',
+    marketDirection: 'خنثی / رنج',
+    chartInspections: [],
+    analysis1H: { mainTrend: 'رنج', marketStructure: 'خنثی', importantLevels: '3620-3650', technicalObservations: 'بدون شکست' },
+    analysis15M: { marketStructure: 'رنج', liquidity: 'بدون هانت', bosChochMss: 'ندارد', fvgOrderBlocks: 'ندارد', importantLevels: '3635' },
+    analysis5M: { entryConfirmation: 'ندارد', candlestickConfirmation: 'تضعیف مومنتوم', entryZone: 'N/A', setupValidity: 'نیازمند شکست 3650' },
+    tradingPlan: {
+      direction: 'NO TRADE',
+      entryZone: 'N/A',
+      entryPrice: null,
+      stopLoss: null,
+      takeProfit1: null,
+      takeProfit2: null,
+      takeProfit3: null,
+      riskToRewardLabel: 'N/A',
+      riskToRewardRatio: null,
+      entryTimeframe: '5M',
+      invalidationLevel: 'N/A',
+      invalidationPrice: null,
+      plannedVsCurrentNote: 'نیاز به صبر',
+      isEntryValidAtCurrentPrice: false,
+    },
+    technicalScores: {
+      priceAction: 5,
+      marketStructure: 4,
+      volume: null,
+      candlestickConfirmation: 4,
+      multiTimeframeAlignment: 4,
+      fundamentalContext: 6,
+      overallScore: 4.6,
+      explanations: {
+        priceAction: 'رنج',
+        marketStructure: 'خنثی',
+        volume: 'N/A',
+        candlestickConfirmation: 'بدون الگو',
+        multiTimeframeAlignment: 'عدم هم‌راستایی',
+        fundamentalContext: 'انتظار برای خبر',
+      },
+    },
+    fundamentalContext: {
+      relevantEvents: 'CPI پیش رو',
+      newsImpact: 'نوسانی',
+      usdContext: 'ثابت',
+      riskConditions: 'ریسک بالای اسپایک خبری',
+      newsAvailable: true,
+    },
+    setupInvalidation: 'منتظر شکست سقف 3650 یا کف 3620 بمانید.',
+    detailedExplanation: {
+      decisionReason: 'بازار در محدوده رنج است و تاییدیه ورود در 5M ثبت نشد.',
+      supportingConfirmations: 'ندارد',
+      timeframeAlignment: 'تضاد 15M و 5M',
+      invalidationConditions: 'ندارد',
+      priceProximityCheck: 'خنثی',
+    },
+    apifyContextUsed: false,
+    validationOverrides: [],
+    aiCouncil: {
+      triggered: true,
+      entryDirection: 'BUY',
+      visionPrimaryModel: 'gemini',
+      consensusLevel: 'STRONG_CONFIRM',
+      approveCount: 1,
+      cautionCount: 0,
+      rejectCount: 0,
+      totalModels: 1,
+      consensusPercent: 100,
+      headlineFa: 'اجماع',
+      headlineEn: 'Consensus',
+      synthesisNoteFa: 'نکته',
+      synthesisNoteEn: 'Note',
+      verdicts: [
+        {
+          id: 'llama70b',
+          modelId: 'llama-3.3-70b',
+          displayName: 'Llama 3.3 70B',
+          provider: 'CloudflareAI',
+          role: 'htf_strategist',
+          roleTitleFa: 'استراتژیست',
+          roleTitleEn: 'Strategist',
+          stance: 'APPROVE',
+          confidence: 88,
+          summary: 'ورود بهینه تایید شد',
+          keyRisk: 'خبر CPI',
+          recommendedEntry: 3630,
+          recommendedStopLoss: 3622,
+          recommendedTakeProfit: 3648,
+        },
+      ],
+    },
+  };
+
+  const textFa = formatReportAsText(sampleNoTrade);
+  assert.match(textFa, /علت عدم معامله: بازار در محدوده رنج است/);
+  assert.match(textFa, /\[ورود: 3630\.00 \| استاپ: 3622\.00 \| خروج: 3648\.00\]/);
+});
+
 

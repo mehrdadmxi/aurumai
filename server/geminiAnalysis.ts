@@ -13,6 +13,7 @@ import {
   clampConfidence,
   extractJsonObjectFromModelText,
   normalizeCouncilStance,
+  parseOptionalPriceLevel,
   synthesizeAiCouncilVerdicts,
 } from '../src/lib/aiCouncil.ts';
 import {
@@ -21,6 +22,7 @@ import {
   evaluateSignalValidity,
   formatGeminiErrorMessage,
   isExplicitNonGoldSymbol,
+  localizeValidationOverrides,
   validateImageFileMeta,
 } from '../src/lib/tradingRules.ts';
 import { runtimeStore } from './config.ts';
@@ -62,8 +64,8 @@ export interface AnalyzeWorkflowCallbacks {
   onStage: (stage: number, totalStages: number, stageKey: string, message: string) => void;
 }
 
-const GEMINI_SYSTEM_INSTRUCTION = `You are Aurum AI, an institutional-grade XAUUSD (Gold) multi-timeframe Smart Money Concepts (SMC) & Price Action trading analyst.
-Your primary objective is to examine THREE chart screenshots together (1H, 15M, and 5M) and deliver a clear, actionable trading plan ("BUY" or "SELL") whenever the charts show a readable price structure and a valid Risk-to-Reward setup (>= 1:1.5), while filtering out non-chart uploads or genuinely untradeable chop.
+const GEMINI_SYSTEM_INSTRUCTION = `You are Aurum AI, an institutional-grade XAUUSD (Gold) integrated Technical & Fundamental trading analyst and Execution Strategist.
+Your primary objective is to examine THREE chart screenshots together (1H, 15M, and 5M) alongside live GoldAPI pricing and macroeconomic news context to find the **best, highest-probability Entry, Stop Loss (SL), and progressive Take Profit / Exit (TP1, TP2, TP3) levels** ("BUY" or "SELL") whenever a valid setup (>= 1:1.5 Risk-to-Reward) exists, OR clearly explain why NO TRADE should be taken when structure/macro conditions fail.
 
 OPERATING RULES:
 1. Practical Chart Inspection:
@@ -72,11 +74,12 @@ OPERATING RULES:
    - Only mark isXauusdOrGold = false if the screenshot EXPLICITLY shows a different non-Gold symbol (such as BTCUSD, ETHUSD, EURUSD, NAS100, US30). If the ticker label is cropped or unclear, assume XAUUSD as submitted.
    - If an image is NOT a financial chart (e.g., blank photo, meme, text document) or has NO readable price numbers anywhere on the chart, set finalDecision to "NO TRADE".
 
-2. Multi-Timeframe Trade Synthesis (1H -> 15M -> 5M):
-   - 1H Chart: Identify the dominant directional bias, swing highs/lows, supply/demand zones, and major liquidity pools.
-   - 15M Chart: Identify market structure (BOS, CHoCH, MSS), liquidity sweeps (BSL/SSL, EQH/EQL), FVGs, and Order Blocks.
-   - 5M Chart: Identify the actionable entry trigger or nearest pullback Entry Zone (limit or market), logical Stop Loss beyond structure/sweep invalidation, and three progressive Take Profit levels (TP1, TP2, TP3) targeting liquidity/structure.
-   - IMPORTANT: A retracement/pullback on 15M or 5M against the 1H trend is NORMAL in real markets (it creates discount buys in a bullish 1H trend or premium sells in a bearish 1H trend). Do NOT treat a lower-timeframe pullback as a "conflict" requiring NO TRADE—instead, align the trade with the higher-probability structure (or counter-trend CHoCH reversal if 15M/5M structure clearly shifted) and place Entry at the key reaction level.
+2. Integrated Technical + Fundamental Synthesis & Optimal Entry / SL / Exit:
+   - 1H Chart: Identify dominant macro trend, major swing highs/lows, supply/demand zones, and liquidity pools.
+   - 15M Chart: Map BOS, CHoCH, MSS, liquidity sweeps (BSL/SSL, EQH/EQL), FVGs, and Order Blocks.
+   - 5M Chart: Pinpoint the most optimal Entry Price/Zone (limit pullback into OB/FVG or confirmed breakout/rejection), the tightest logical Stop Loss beyond invalidation/liquidity sweep, and optimal Exit levels (TP1 conservative liquidity target >= 1:1.5 RR, TP2 structural target, TP3 extended target).
+   - Fundamental Integration: Cross-check visible macro headlines, USD/DXY pressure, Treasury yields, and upcoming Fed/CPI/NFP event risk to validate direction, refine SL buffer against news spikes, or filter risky setups.
+   - IMPORTANT: A retracement/pullback on 15M or 5M against the 1H trend is NORMAL in real markets (creating discount buys in a bullish 1H trend or premium sells in a bearish 1H trend). Do NOT treat a normal pullback as a "conflict" requiring NO TRADE—instead, align the trade with the higher-probability structure and place Entry at the optimal reaction level.
 
 3. Strict Evidence & Non-Fabrication Rules:
    - ONLY cite indicators that are visibly rendered on the screenshots (e.g., EMA, RSI, MACD). If none are shown, analyze pure price action and structure.
@@ -84,9 +87,10 @@ OPERATING RULES:
    - If News data is marked unavailable in the prompt context, set fundamentalScore to null (N/A) and note news is unavailable.
    - Read prices directly from the visible chart price axis on the screenshots. Never invent prices detached from the uploaded charts.
 
-4. Signal & Risk-to-Reward Construction:
+4. Signal Construction & Mandatory NO TRADE Reason Rule:
    - Return exactly one primary decision: "BUY", "SELL", or "NO TRADE".
-   - Actively provide a "BUY" or "SELL" plan whenever a directional edge and clear structural SL/TP levels exist on the screenshots (do NOT default to "NO TRADE" out of excessive caution). Reserve "NO TRADE" only for non-charts, non-Gold assets, unreadable charts with no price scale, or completely flat/directionless range chop where no 1:1.5 setup exists.
+   - Actively provide a "BUY" or "SELL" plan with optimal Entry, Stop Loss, and Exit (TP1, TP2, TP3) whenever a directional edge and >= 1:1.5 Risk-to-Reward setup exist on the screenshots.
+   - Whenever finalDecision is "NO TRADE", you MUST explicitly state the concrete technical AND fundamental causes in BOTH marketDirection AND detailedExplanation.decisionReason (e.g., choppy directionless range across 15M/5M, counter-trend 5M without CHoCH/engulfing confirmation, SL distance breaking 1:1.5 RR, missing readable price scale, or high-impact Fed/CPI event volatility), AND state in setupInvalidation / analysis5M.setupValidity what specific confirmation or breakout would make a trade valid next.
    - Analyze based on the uploaded charts' own price scale even if the GoldAPI live price differs (the user may be testing historical, replay, or broker/futures Gold charts). Note any price gap vs GoldAPI in plannedVsCurrentNote without forcing NO TRADE.
    - Always ensure numeric Entry, Stop Loss, TP1, TP2, and TP3 satisfy Risk-to-Reward >= 1.5 at TP1 (and preferably 1.8–2.5+):
      - For BUY: stopLoss < entryPrice < takeProfit1 <= takeProfit2 <= takeProfit3.
@@ -503,8 +507,9 @@ ${outputLanguageInstruction}
 
 Execution Checklist:
 - First verify the images are financial price charts with visible price numbers (do NOT reject cropped charts if the ticker or timeframe text is not shown, unless a different symbol like BTCUSD/EURUSD is explicitly visible).
-- Synthesize 1H bias + 15M structure/liquidity + 5M entry trigger or pullback zone to produce an actionable "BUY" or "SELL" trading plan whenever a valid setup exists.
+- Synthesize BOTH technical structure (1H bias + 15M structure/liquidity + 5M trigger) AND fundamental news/USD context to find the best Entry, Stop Loss, and Exit (TP1, TP2, TP3) levels whenever a valid setup exists.
 - Read Entry, Stop Loss, TP1, TP2, and TP3 strictly from the price scale visible on the uploaded screenshots, ensuring RR >= 1.5 at TP1.
+- If the decision is "NO TRADE", clearly explain the exact technical AND fundamental reasons why no trade should be entered in detailedExplanation.decisionReason and state what confirmation would trigger a valid setup next.
 - Mention any difference between the screenshot's current price and the GoldAPI reference price (${
     goldData.price ?? 'UNAVAILABLE'
   }) in plannedVsCurrentNote, WITHOUT rejecting valid historical, replay, or broker-offset charts as NO TRADE.`;
@@ -909,12 +914,19 @@ Execution Checklist:
           displayName: `${providerLabel} (${getModelNameForProvider(reviewProvider)})`,
           provider: reviewProvider,
           role: 'cloud_auditor',
-          roleTitleFa: 'ممیز ارشد هوش مصنوعی ابری و مدیریت ریسک',
-          roleTitleEn: 'Senior Cloud AI & Risk Auditor',
+          roleTitleFa: 'متخصص تحلیل تکنیکال، فاندامنتال و بهینه‌سازی ورود/استاپ/خروج',
+          roleTitleEn: 'Senior Technical, Fundamental & Optimal Entry/SL/Exit Auditor',
           stance: review.alignmentConfirmed ? 'APPROVE' : 'CAUTION',
           confidence: review.alignmentConfirmed ? 84 : 62,
           summary: review.verificationNote,
           keyRisk: review.riskAdvisory || '',
+          ...(review.recommendedEntry != null ? { recommendedEntry: review.recommendedEntry } : {}),
+          ...(review.recommendedStopLoss != null
+            ? { recommendedStopLoss: review.recommendedStopLoss }
+            : {}),
+          ...(review.recommendedTakeProfit != null
+            ? { recommendedTakeProfit: review.recommendedTakeProfit }
+            : {}),
           latencyMs: Date.now() - start,
         });
       }
@@ -963,12 +975,19 @@ Execution Checklist:
           displayName: `FreeAI (${freeAiModel})`,
           provider: 'FreeAI',
           role: 'cloud_auditor',
-          roleTitleFa: 'ممیز استدلال و منطق ستاپ (FreeAI)',
-          roleTitleEn: 'Setup Logic & Risk Reasoning Auditor (FreeAI)',
+          roleTitleFa: 'متخصص تحلیل تکنیکال، فاندامنتال و ورود/خروج (FreeAI)',
+          roleTitleEn: 'Technical, Fundamental & Entry/SL/Exit Specialist (FreeAI)',
           stance: review.alignmentConfirmed ? 'APPROVE' : 'CAUTION',
           confidence: review.alignmentConfirmed ? 82 : 62,
           summary: review.verificationNote,
           keyRisk: review.riskAdvisory || '',
+          ...(review.recommendedEntry != null ? { recommendedEntry: review.recommendedEntry } : {}),
+          ...(review.recommendedStopLoss != null
+            ? { recommendedStopLoss: review.recommendedStopLoss }
+            : {}),
+          ...(review.recommendedTakeProfit != null
+            ? { recommendedTakeProfit: review.recommendedTakeProfit }
+            : {}),
           latencyMs: Date.now() - start,
         });
       }
@@ -987,18 +1006,25 @@ Execution Checklist:
     }
     const start = Date.now();
     try {
+      const gemNewsBrief =
+        newsState.items.length > 0
+          ? newsState.items
+              .slice(0, 3)
+              .map((n) => `${n.headline} (${n.goldImpact})`)
+              .join(' | ')
+          : 'Unavailable';
       const gemPrompt = `${
         language === 'fa'
-          ? 'Write summary and keyRisk concisely in Persian (Farsi) trading terminology.'
-          : 'Write summary and keyRisk concisely in English trading terminology.'
+          ? 'Write summary and keyRisk concisely in Persian (Farsi) trading terminology, integrating BOTH technical structure AND fundamental news impact to verify/optimize the best Entry, Stop Loss, and Exit (TP1).'
+          : 'Write summary and keyRisk concisely in English trading terminology, integrating BOTH technical structure AND fundamental news impact to verify/optimize the best Entry, Stop Loss, and Exit (TP1).'
       }
-Evaluate XAUUSD ${finalDecision} Entry=${entryPrice ?? 'N/A'}, SL=${stopLoss ?? 'N/A'}, TP1=${
-        takeProfit1 ?? 'N/A'
-      }, RR=${validity.rrRatio?.toFixed(2) ?? 'N/A'}.
-1H: ${String(a1h.mainTrend || '')}
-15M: ${String(a15m.bosChochMss || '')}
-5M: ${String(a5m.entryConfirmation || '')}
-Return ONLY valid JSON: {"stance":"APPROVE"|"CAUTION"|"REJECT","confidence":0-100,"summary":"...","keyRisk":"..."}`;
+Acting as a senior XAUUSD Technical + Fundamental Strategist, evaluate XAUUSD ${finalDecision}:
+- Proposed Entry=${entryPrice ?? 'N/A'}, SL=${stopLoss ?? 'N/A'}, TP1=${takeProfit1 ?? 'N/A'}, RR=${validity.rrRatio?.toFixed(2) ?? 'N/A'}
+- 1H: ${String(a1h.mainTrend || '')}
+- 15M: ${String(a15m.bosChochMss || '')}
+- 5M: ${String(a5m.entryConfirmation || '')}
+- Macro & Fundamental News: ${gemNewsBrief}
+Return ONLY valid JSON: {"stance":"APPROVE"|"CAUTION"|"REJECT","confidence":0-100,"summary":"...","keyRisk":"...","recommendedEntry":number|null,"recommendedStopLoss":number|null,"recommendedTakeProfit":number|null}`;
 
       const councilModels: Array<{ model: string; thinkingLevel?: ThinkingLevel }> = [
         { model: 'gemini-3.5-flash-lite', thinkingLevel: ThinkingLevel.MINIMAL },
@@ -1034,6 +1060,9 @@ Return ONLY valid JSON: {"stance":"APPROVE"|"CAUTION"|"REJECT","confidence":0-10
       const summary = String(parsedGem.summary || '').trim();
       if (summary) {
         runtimeStore.recordApiSuccess('Gemini');
+        const recommendedEntry = parseOptionalPriceLevel(parsedGem.recommendedEntry);
+        const recommendedStopLoss = parseOptionalPriceLevel(parsedGem.recommendedStopLoss);
+        const recommendedTakeProfit = parseOptionalPriceLevel(parsedGem.recommendedTakeProfit);
         councilVerdicts.push({
           id: 'cloud-gemini',
           modelId: usedCouncilModel,
@@ -1045,12 +1074,15 @@ Return ONLY valid JSON: {"stance":"APPROVE"|"CAUTION"|"REJECT","confidence":0-10
                 : 'Gemini 3.5 Flash Lite',
           provider: 'Gemini',
           role: 'cloud_auditor',
-          roleTitleFa: 'هوش مصنوعی ابری همفکر (Gemini)',
-          roleTitleEn: 'Cloud AI Entry Co-Strategist (Gemini)',
+          roleTitleFa: 'متخصص تحلیل تکنیکال، فاندامنتال و نقطه ورود (Gemini)',
+          roleTitleEn: 'Technical, Fundamental & Optimal Entry Strategist (Gemini)',
           stance: normalizeCouncilStance(parsedGem.stance),
           confidence: clampConfidence(parsedGem.confidence, 82),
           summary,
           keyRisk: String(parsedGem.keyRisk || '').trim(),
+          ...(recommendedEntry !== null ? { recommendedEntry } : {}),
+          ...(recommendedStopLoss !== null ? { recommendedStopLoss } : {}),
+          ...(recommendedTakeProfit !== null ? { recommendedTakeProfit } : {}),
           latencyMs: Date.now() - start,
         });
       }
@@ -1145,13 +1177,41 @@ Return ONLY valid JSON: {"stance":"APPROVE"|"CAUTION"|"REJECT","confidence":0-10
   const freshness: 'live' | 'cached' | 'unavailable' =
     goldData.price === null ? 'unavailable' : goldData.isCached ? 'cached' : 'live';
 
+  const localizedOverrides = localizeValidationOverrides(validationOverrides, language);
   const overrideNotice =
-    validationOverrides.length > 0
+    localizedOverrides.length > 0
       ? (language === 'fa'
-          ? 'تغییر خودکار به عدم معامله (NO TRADE) توسط موتور اعتبارسنجی: '
+          ? 'دلیل عدم ورود به معامله (تاییدنشده توسط قوانین مدیریت ریسک): '
           : 'Deterministic Validation Engine enforced NO TRADE: ') +
-        validationOverrides.join(' | ')
+        localizedOverrides.join(' | ')
       : '';
+
+  const rawDecisionReason = String(expl.decisionReason || '').trim();
+  const syntheticNoTradeFallback = [
+    String(parsedRaw.marketDirection || '').trim(),
+    String(a5m.setupValidity || '').trim(),
+    String(fund.riskConditions || '').trim(),
+    String(parsedRaw.setupInvalidation || '').trim(),
+  ]
+    .filter(Boolean)
+    .join(' — ');
+
+  const defaultNoTradeReason =
+    language === 'fa'
+      ? 'در تایم‌فریم‌های بررسی‌شده، هم‌راستایی کامل تکنیکال و فاندامنتال یا ستاپ ورود با نسبت ریسک به ریوارد حداقل 1:1.5 تایید نشد؛ بنابراین برای حفظ سرمایه تصمیم عدم معامله (NO TRADE) صادر شد.'
+      : 'Technical multi-timeframe structure and fundamental risk did not yield a qualifying setup with at least 1:1.5 Risk-to-Reward, so capital preservation requires NO TRADE.';
+
+  const resolvedDecisionReason =
+    finalDecision === 'NO TRADE'
+      ? [overrideNotice, rawDecisionReason || syntheticNoTradeFallback || defaultNoTradeReason]
+          .filter(Boolean)
+          .join('\n\n')
+      : overrideNotice
+        ? `${overrideNotice}\n\n${rawDecisionReason}`
+        : rawDecisionReason;
+
+  const noTradeReasonSummary =
+    finalDecision === 'NO TRADE' ? resolvedDecisionReason : undefined;
 
   const report: AnalysisReport = {
     id: analysisId,
@@ -1164,6 +1224,7 @@ Return ONLY valid JSON: {"stance":"APPROVE"|"CAUTION"|"REJECT","confidence":0-10
     goldReferencePrice: goldData.price,
     goldDataFreshness: freshness,
     decision: finalDecision,
+    ...(noTradeReasonSummary ? { noTradeReason: noTradeReasonSummary } : {}),
     signalStatus: finalDecision === 'NO TRADE' ? 'UNVERIFIED' : 'ACTIVE',
     marketDirection: String(parsedRaw.marketDirection || 'Neutral / Unclear'),
     chartInspections: inspections,
@@ -1235,9 +1296,7 @@ Return ONLY valid JSON: {"stance":"APPROVE"|"CAUTION"|"REJECT","confidence":0-10
     },
     setupInvalidation: String(parsedRaw.setupInvalidation || ''),
     detailedExplanation: {
-      decisionReason: overrideNotice
-        ? `${overrideNotice}\n\n${String(expl.decisionReason || '')}`
-        : String(expl.decisionReason || ''),
+      decisionReason: resolvedDecisionReason,
       supportingConfirmations: [
         String(expl.supportingConfirmations || '').trim(),
         moondreamScoutNote

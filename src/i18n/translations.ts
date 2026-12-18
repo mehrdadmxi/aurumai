@@ -177,6 +177,10 @@ export const translations = {
       qAlignment: 'وضعیت هم‌راستایی یا تعارض تایم‌فریم‌ها',
       qInvalidation: 'چه شرایطی این ستاپ معاملاتی را باطل می‌کند؟',
       qProximity: 'آیا قیمت مرجع فعلی همچنان نزدیک نقطه ورود پیشنهادی است؟',
+      noTradeBannerTitle: 'علت و دلیل عدم معامله (NO TRADE)',
+      noTradeWaitCondition: 'شرط لازم برای ورود بعدی / ابطال:',
+      noTradeDefaultDetail:
+        'بر اساس تحلیل تکنیکال چندتایم‌فریمی و زمینه فاندامنتال، هم‌راستایی کامل یا ستاپ ورود با نسبت ریسک به ریوارد حداقل 1:1.5 در قیمت‌های فعلی تایید نشد.',
       scoreDisclaimer: 'این امتیاز نشان‌دهنده کیفیت شواهد تکنیکال موجود در چارت‌هاست و به معنای درصد احتمال برد یا تضمین سود نیست.',
       inspectionTitle: 'نتیجه بازرسی هوشمند تصاویر چارت',
       noReportTitle: 'گزارشی انتخاب نشده است',
@@ -193,6 +197,10 @@ export const translations = {
         stanceApprove: 'تایید ورود',
         stanceCaution: 'احتیاط',
         stanceReject: 'رد ورود',
+        optimalLevelsLabel: 'نقاط بهینه پیشنهادی',
+        recEntry: 'ورود',
+        recSl: 'استاپ لاس',
+        recTp: 'خروج (TP)',
       },
     },
     signals: {
@@ -550,6 +558,10 @@ export const translations = {
       qAlignment: 'Timeframe agreement or conflict',
       qInvalidation: 'Conditions that invalidate the setup',
       qProximity: 'Reference price proximity to proposed entry',
+      noTradeBannerTitle: 'Why No Trade Was Recommended (NO TRADE)',
+      noTradeWaitCondition: 'Condition Required Before Next Entry / Invalidation:',
+      noTradeDefaultDetail:
+        'Combined multi-timeframe technical structure and fundamental risk did not confirm a valid setup with at least 1:1.5 Risk-to-Reward.',
       scoreDisclaimer: 'This score reflects the quality of visible technical evidence only and is not a probability of winning.',
       inspectionTitle: 'Automated Chart Pre-Inspection',
       noReportTitle: 'No Analysis Report Selected',
@@ -566,6 +578,10 @@ export const translations = {
         stanceApprove: 'APPROVE',
         stanceCaution: 'CAUTION',
         stanceReject: 'REJECT',
+        optimalLevelsLabel: 'Suggested Optimal Levels',
+        recEntry: 'Entry',
+        recSl: 'Stop Loss',
+        recTp: 'Exit (TP)',
       },
     },
     signals: {

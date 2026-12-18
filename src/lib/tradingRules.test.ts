@@ -13,6 +13,7 @@ import {
   isApifyApiToken,
   isExplicitNonGoldSymbol,
   isLikelyMarketauxKey,
+  localizeValidationOverrides,
   maskSecret,
   matchesGoldMacroKeywords,
   MAX_IMAGE_BYTES,
@@ -511,6 +512,26 @@ test('mergeAndRankNewsItems deduplicates URLs/headlines and prioritizes recent i
   assert.ok(!merged.some((item) => item.id === 'old-1'));
   assert.ok(!merged.some((item) => item.id === 'fresh-1-dup'));
 });
+
+test('localizeValidationOverrides translates deterministic NO TRADE override reasons into fluent Persian', () => {
+  const rawReasons = [
+    'Risk-to-Reward ratio (1.15) is below the mandatory 1:1.5 minimum.',
+    'BUY setup requires Stop Loss below Entry and Take Profit above Entry.',
+    'Current GoldAPI reference price (3665) has already passed TP1 (3660); entry window has passed.',
+    'Slot 15M: Detected symbol (BTCUSD) is not XAUUSD / Gold.',
+  ];
+
+  const fa = localizeValidationOverrides(rawReasons, 'fa');
+  assert.equal(fa.length, 4);
+  assert.match(fa[0], /نسبت ریسک به ریوارد \(1\.15\) کمتر از حداقل الزامی 1:1\.5 است/);
+  assert.match(fa[1], /ستاپ خرید \(BUY\)/);
+  assert.match(fa[2], /از حد سود اول \(3660\) عبور کرده/);
+  assert.match(fa[3], /BTCUSD.*طلا \(XAUUSD\) نیست/);
+
+  const en = localizeValidationOverrides(rawReasons, 'en');
+  assert.deepEqual(en, rawReasons);
+});
+
 
 
 

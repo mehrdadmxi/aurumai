@@ -11,6 +11,7 @@ import {
   clampConfidence,
   extractJsonObjectFromModelText,
   normalizeCouncilStance,
+  parseOptionalPriceLevel,
 } from '../src/lib/aiCouncil.ts';
 import { maskSecret } from '../src/lib/tradingRules.ts';
 import { getAiBinding, getEnvVar } from './env.ts';
@@ -781,7 +782,7 @@ async function analyzeChartsViaSingleImageMapReduce(params: {
     .join('\n\n');
 
   const compactSynthSystem =
-    'You are Aurum AI, an institutional XAUUSD Smart Money Concepts analyst. Synthesize the extracted 1H, 15M, and 5M chart readings into a single valid JSON object matching the schema. Return BUY or SELL when a readable directional edge with RR >= 1.5 exists (BUY: SL < entry < TP1 <= TP2 <= TP3; SELL: SL > entry > TP1 >= TP2 >= TP3), or NO TRADE if unreadable/choppy. Use exact price numbers extracted from the chart readings. Keep each text field crisp (1-2 sentences). Output ONLY strict valid JSON.';
+    'You are Aurum AI, an institutional XAUUSD Technical & Fundamental trading analyst. Synthesize the extracted 1H, 15M, and 5M chart readings together with the macro news/USD context into a single valid JSON object matching the schema. Optimize the best structural Entry, Stop Loss, and Take Profit (Exit TP1-TP3) levels whenever a readable directional edge with RR >= 1.5 exists (BUY: SL < entry < TP1 <= TP2 <= TP3; SELL: SL > entry > TP1 >= TP2 >= TP3). If returning NO TRADE, detailedExplanation.decisionReason and setupInvalidation MUST clearly state the exact technical and fundamental reasons why no trade was taken and what confirmation is required next. Keep each text field crisp (1-2 sentences). Output ONLY strict valid JSON.';
 
   const compactUserContext = params.userPrompt.slice(0, 1800);
   const synthUserPrompt = `${compactUserContext}
@@ -988,22 +989,22 @@ export async function runCloudflareEntryCouncil(params: {
 
   const langInstruction =
     params.language === 'fa'
-      ? 'Write summary and keyRisk in concise, professional Persian (Farsi) trading terminology (max 2 sentences each).'
-      : 'Write summary and keyRisk in concise institutional English trading terminology (max 2 sentences each).';
+      ? 'Write summary and keyRisk in concise, professional Persian (Farsi) trading terminology (max 2 sentences each), combining Technical structure + Fundamental news impact to evaluate/refine optimal Entry, Stop Loss, and Take Profit (Exit).'
+      : 'Write summary and keyRisk in concise institutional English trading terminology (max 2 sentences each), combining Technical structure + Fundamental news impact to evaluate/refine optimal Entry, Stop Loss, and Take Profit (Exit).';
 
-  const setupBrief = `XAUUSD Setup Requiring Entry-Point Deliberation:
+  const setupBrief = `XAUUSD Setup Requiring Specialist Technical + Fundamental Deliberation & Optimal Entry/SL/Exit Review:
 - Proposed Signal: ${params.decision}
 - Market Direction: ${params.marketDirection}
-- Entry: ${params.entryPrice ?? 'N/A'} | SL: ${params.stopLoss ?? 'N/A'}
-- Targets: TP1=${params.takeProfit1 ?? 'N/A'}, TP2=${params.takeProfit2 ?? 'N/A'}, TP3=${params.takeProfit3 ?? 'N/A'} (RR=${params.rrRatio ? params.rrRatio.toFixed(2) : 'N/A'})
+- Proposed Levels: Entry=${params.entryPrice ?? 'N/A'} | SL=${params.stopLoss ?? 'N/A'} | TP1=${params.takeProfit1 ?? 'N/A'}, TP2=${params.takeProfit2 ?? 'N/A'}, TP3=${params.takeProfit3 ?? 'N/A'} (RR=${params.rrRatio ? params.rrRatio.toFixed(2) : 'N/A'})
 - Live GoldAPI Reference: ${params.goldReferencePrice ?? 'Unavailable'}
 - 1H Bias: ${params.analysis1H}
 - 15M Structure: ${params.analysis15M}
 - 5M Trigger: ${params.analysis5M}
-- Macro News: ${params.newsSummary}
+- Macro & Fundamental News: ${params.newsSummary}
 
+Task: Acting as a Technical + Fundamental specialist, assess whether the proposed Entry, Stop Loss, and Exit (TP1) are optimal based on the analysis, state your refined optimal Entry/SL/TP1 in the numeric fields (or confirm the proposed ones), and explain any technical or fundamental risk.
 ${langInstruction}
-Return ONLY valid JSON: {"stance":"APPROVE"|"CAUTION"|"REJECT","confidence":0-100,"summary":"...","keyRisk":"..."}`;
+Return ONLY valid JSON: {"stance":"APPROVE"|"CAUTION"|"REJECT","confidence":0-100,"summary":"...","keyRisk":"...","recommendedEntry":number|null,"recommendedStopLoss":number|null,"recommendedTakeProfit":number|null}`;
 
   const chart1H = params.charts.find((c) => c.timeframe === '1H');
   const chart15M = params.charts.find((c) => c.timeframe === '15M');
@@ -1038,7 +1039,7 @@ Return ONLY valid JSON: {"stance":"APPROVE"|"CAUTION"|"REJECT","confidence":0-10
           }
           userContent.push({
             type: 'text',
-            text: `You are ${spec.displayName}, serving as ${spec.roleTitleEn}. Visually verify on these screenshots whether the proposed ${params.decision} entry (${params.entryPrice ?? 'N/A'}) and SL (${params.stopLoss ?? 'N/A'}) align with visible candles, liquidity, and key levels.\n\n${setupBrief}`,
+            text: `You are ${spec.displayName}, serving as ${spec.roleTitleEn}. Visually combine chart structure with macro/fundamental context to verify or refine the best Entry (${params.entryPrice ?? 'N/A'}), Stop Loss (${params.stopLoss ?? 'N/A'}), and Take Profit (${params.takeProfit1 ?? 'N/A'}) for this ${params.decision} setup.\n\n${setupBrief}`,
           });
 
           const raw = await runCloudflareModelText({
@@ -1047,15 +1048,18 @@ Return ONLY valid JSON: {"stance":"APPROVE"|"CAUTION"|"REJECT","confidence":0-10
               {
                 role: 'system',
                 content:
-                  'You are a specialist XAUUSD Chart Vision Auditor in a multi-AI trading council. Output ONLY strict JSON.',
+                  'You are a specialist XAUUSD Technical, Fundamental & Chart Vision Strategist in a multi-AI council focused on optimal Entry, Stop Loss, and Exit targets. Output ONLY strict JSON.',
               },
               { role: 'user', content: userContent },
             ],
             temperature: 0.15,
-            maxTokens: 600,
+            maxTokens: 650,
             timeoutMs: 7_500,
           });
           const parsed = extractJsonObjectFromModelText(raw);
+          const recommendedEntry = parseOptionalPriceLevel(parsed.recommendedEntry);
+          const recommendedStopLoss = parseOptionalPriceLevel(parsed.recommendedStopLoss);
+          const recommendedTakeProfit = parseOptionalPriceLevel(parsed.recommendedTakeProfit);
           const verdict: AiCouncilMemberVerdict = {
             id: spec.key,
             modelId: spec.modelId,
@@ -1068,6 +1072,9 @@ Return ONLY valid JSON: {"stance":"APPROVE"|"CAUTION"|"REJECT","confidence":0-10
             confidence: clampConfidence(parsed.confidence, 76),
             summary: String(parsed.summary || '').trim(),
             keyRisk: String(parsed.keyRisk || '').trim(),
+            ...(recommendedEntry !== null ? { recommendedEntry } : {}),
+            ...(recommendedStopLoss !== null ? { recommendedStopLoss } : {}),
+            ...(recommendedTakeProfit !== null ? { recommendedTakeProfit } : {}),
             latencyMs: Date.now() - start,
           };
           params.onVerdict?.(verdict);
@@ -1098,7 +1105,7 @@ Return ONLY valid JSON: {"stance":"APPROVE"|"CAUTION"|"REJECT","confidence":0-10
             params.entryPrice ?? 'current price'
           }. In 2 short factual English sentences, describe: 1) visible price level on the right axis, recent candle direction, wicks, or support/resistance near ${
             params.entryPrice ?? 'current price'
-          }; 2) whether visible 5M price action supports ${params.decision} or shows opposing pressure.`;
+          } and SL ${params.stopLoss ?? 'N/A'}; 2) whether visible 5M price action supports ${params.decision} entry or suggests a tighter Entry/SL/TP.`;
           const rawText = await runCloudflareModelText({
             modelId: moondreamSpec.modelId,
             messages: [
@@ -1121,6 +1128,9 @@ Return ONLY valid JSON: {"stance":"APPROVE"|"CAUTION"|"REJECT","confidence":0-10
           let confidence = 72;
           let summary = '';
           let keyRisk = '';
+          let recommendedEntry: number | null = null;
+          let recommendedStopLoss: number | null = null;
+          let recommendedTakeProfit: number | null = null;
           let parsedDirectly = false;
 
           try {
@@ -1131,6 +1141,9 @@ Return ONLY valid JSON: {"stance":"APPROVE"|"CAUTION"|"REJECT","confidence":0-10
               confidence = clampConfidence(parsed.confidence, 74);
               summary = candidateSummary;
               keyRisk = String(parsed.keyRisk || '').trim();
+              recommendedEntry = parseOptionalPriceLevel(parsed.recommendedEntry);
+              recommendedStopLoss = parseOptionalPriceLevel(parsed.recommendedStopLoss);
+              recommendedTakeProfit = parseOptionalPriceLevel(parsed.recommendedTakeProfit);
               parsedDirectly = true;
             }
           } catch {
@@ -1150,19 +1163,20 @@ Return ONLY valid JSON: {"stance":"APPROVE"|"CAUTION"|"REJECT","confidence":0-10
                   {
                     role: 'system',
                     content:
-                      'You convert a 5M XAUUSD visual chart observation from Moondream 3.1 Vision into a structured Entry-Point Council verdict. Base your verdict strictly on whether the visual observation aligns with or opposes the proposed trade direction. Output ONLY valid JSON.',
+                      'You convert a 5M XAUUSD visual chart observation from Moondream 3.1 Vision into a structured Technical + Fundamental Entry-Point Council verdict focused on optimal Entry, SL, and TP. Output ONLY valid JSON.',
                   },
                   {
                     role: 'user',
                     content: `Proposed Trade: ${params.decision} XAUUSD | Entry: ${params.entryPrice ?? 'N/A'} | SL: ${params.stopLoss ?? 'N/A'} | TP1: ${params.takeProfit1 ?? 'N/A'}
+Macro News: ${params.newsSummary}
 Moondream 5M Visual Observation (English): "${englishObservation}"
 
 ${langInstruction}
-Return ONLY valid JSON: {"stance":"APPROVE"|"CAUTION"|"REJECT","confidence":55-92,"summary":"<concise 1-2 sentence 5M visual summary faithfully reflecting Moondream's observation>","keyRisk":"<concise 1-sentence 5M risk note>"}`,
+Return ONLY valid JSON: {"stance":"APPROVE"|"CAUTION"|"REJECT","confidence":55-92,"summary":"<concise 1-2 sentence 5M technical+fundamental & entry/SL summary>","keyRisk":"<concise 1-sentence risk note>","recommendedEntry":number|null,"recommendedStopLoss":number|null,"recommendedTakeProfit":number|null}`,
                   },
                 ],
                 temperature: 0.1,
-                maxTokens: 320,
+                maxTokens: 380,
                 timeoutMs: 4_500,
               });
               const evaluated = extractJsonObjectFromModelText(evalRaw);
@@ -1172,6 +1186,9 @@ Return ONLY valid JSON: {"stance":"APPROVE"|"CAUTION"|"REJECT","confidence":55-9
                 confidence = clampConfidence(evaluated.confidence, 72);
                 summary = evalSummary;
                 keyRisk = String(evaluated.keyRisk || '').trim();
+                recommendedEntry = parseOptionalPriceLevel(evaluated.recommendedEntry);
+                recommendedStopLoss = parseOptionalPriceLevel(evaluated.recommendedStopLoss);
+                recommendedTakeProfit = parseOptionalPriceLevel(evaluated.recommendedTakeProfit);
               }
             } catch {
               // Fallback only if target language is English so we never emit broken/raw text into Persian UI
@@ -1208,6 +1225,9 @@ Return ONLY valid JSON: {"stance":"APPROVE"|"CAUTION"|"REJECT","confidence":55-9
             confidence,
             summary: summary.slice(0, 260),
             keyRisk: keyRisk.slice(0, 200),
+            ...(recommendedEntry !== null ? { recommendedEntry } : {}),
+            ...(recommendedStopLoss !== null ? { recommendedStopLoss } : {}),
+            ...(recommendedTakeProfit !== null ? { recommendedTakeProfit } : {}),
             latencyMs: Date.now() - start,
           };
           params.onVerdict?.(verdict);
@@ -1223,7 +1243,7 @@ Return ONLY valid JSON: {"stance":"APPROVE"|"CAUTION"|"REJECT","confidence":55-9
     );
   }
 
-  // 3. Dedicated Technical, SMC Reasoning, Quantitative RR & Fast Momentum Specialists
+  // 3. Dedicated Technical, Fundamental, SMC Reasoning & Quantitative Entry/SL/TP Specialists
   for (const spec of CLOUDFLARE_ENTRY_COUNCIL_TEXT_SPECIALISTS) {
     tasks.push(
       (async (): Promise<AiCouncilMemberVerdict | null> => {
@@ -1234,7 +1254,7 @@ Return ONLY valid JSON: {"stance":"APPROVE"|"CAUTION"|"REJECT","confidence":55-9
             messages: [
               {
                 role: 'system',
-                content: `You are ${spec.displayName}, serving on Aurum AI's XAUUSD Entry-Point Council as: ${spec.roleTitleEn}. Critically evaluate whether the proposed entry should be taken, reduced with caution, or avoided. Return ONLY valid JSON.`,
+                content: `You are ${spec.displayName}, serving on Aurum AI's XAUUSD Council as: ${spec.roleTitleEn}. Integrate BOTH multi-timeframe technical structure AND fundamental macro news to evaluate and refine the best Entry, Stop Loss, and Exit (TP1) levels. Return ONLY valid JSON.`,
               },
               {
                 role: 'user',
@@ -1242,12 +1262,15 @@ Return ONLY valid JSON: {"stance":"APPROVE"|"CAUTION"|"REJECT","confidence":55-9
               },
             ],
             temperature: 0.15,
-            maxTokens: 700,
+            maxTokens: 750,
             timeoutMs: 7_000,
           });
           const parsed = extractJsonObjectFromModelText(raw);
           const summary = String(parsed.summary || '').trim();
           if (!summary) return null;
+          const recommendedEntry = parseOptionalPriceLevel(parsed.recommendedEntry);
+          const recommendedStopLoss = parseOptionalPriceLevel(parsed.recommendedStopLoss);
+          const recommendedTakeProfit = parseOptionalPriceLevel(parsed.recommendedTakeProfit);
           const verdict: AiCouncilMemberVerdict = {
             id: spec.key,
             modelId: spec.modelId,
@@ -1260,6 +1283,9 @@ Return ONLY valid JSON: {"stance":"APPROVE"|"CAUTION"|"REJECT","confidence":55-9
             confidence: clampConfidence(parsed.confidence, 75),
             summary,
             keyRisk: String(parsed.keyRisk || '').trim(),
+            ...(recommendedEntry !== null ? { recommendedEntry } : {}),
+            ...(recommendedStopLoss !== null ? { recommendedStopLoss } : {}),
+            ...(recommendedTakeProfit !== null ? { recommendedTakeProfit } : {}),
             latencyMs: Date.now() - start,
           };
           params.onVerdict?.(verdict);
