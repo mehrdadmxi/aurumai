@@ -14,6 +14,11 @@ import {
 } from '../src/lib/aiCouncil.ts';
 import { maskSecret } from '../src/lib/tradingRules.ts';
 import { getAiBinding, getEnvVar } from './env.ts';
+import {
+  getFreeAiApiKeys,
+  getFreeAiModelName,
+  synthesizeReportJsonWithFreeAi,
+} from './openaiService.ts';
 
 type ChatMessageContent =
   | string
@@ -637,7 +642,7 @@ export async function scoutChartWithMoondream(params: {
       ],
       temperature: 0.1,
       maxTokens: 160,
-      timeoutMs: 8_000,
+      timeoutMs: 4_500,
       moondreamImageDataUrl: params.chart5mDataUrl,
       moondreamPrompt: prompt,
     });
@@ -665,13 +670,14 @@ async function inspectSingleChartWithCandidates(params: {
   chart: { timeframe: TimeframeSlot; mimeType: string; dataUrl: string };
   candidates: Array<{ modelId: string; displayName: string; timeoutMs: number }>;
 }): Promise<{ timeframe: TimeframeSlot; modelId: string; summary: string }> {
-  const prompt = `Inspect this single ${params.chart.timeframe} trading chart screenshot.
+  const prompt = `Inspect this single ${params.chart.timeframe} trading chart screenshot accurately.
 Verify whether it is a financial candlestick/bar chart with readable price numbers on the right axis.
-Extract:
-1) Trend/direction, swing highs/lows, key S/R or liquidity/FVG/OB levels visible on the price axis.
-2) Exact latest price value readable on the right axis (number) and recent candle action (e.g., engulfing, sweep, rejection).
-3) Any visible symbol name or indicators.
-Keep the answer factual and concise (under 110 words).`;
+Extract exact numeric details:
+1) Current/latest price value on the right axis + highest swing high & lowest swing low prices visible.
+2) Market structure: directional trend, BOS/CHoCH/MSS levels, BSL/SSL liquidity sweeps, FVG/OB price zones.
+3) Recent candle pattern (engulfing, rejection wick, displacement) and candidate Entry, Stop Loss, and TP1/TP2/TP3 price levels if 5M/15M.
+4) Visible symbol name or indicators.
+Keep the answer factual, number-focused, and concise (under 135 words).`;
 
   const errors: string[] = [];
   for (const candidate of params.candidates) {
@@ -689,7 +695,7 @@ Keep the answer factual and concise (under 110 words).`;
           },
         ],
         temperature: 0.1,
-        maxTokens: 280,
+        maxTokens: 340,
         timeoutMs: candidate.timeoutMs,
         disableThinking: true,
         preferStream: !isMoondream,
@@ -723,9 +729,9 @@ async function analyzeChartsViaSingleImageMapReduce(params: {
       inspectSingleChartWithCandidates({
         chart: chart1H,
         candidates: [
-          { modelId: '@cf/google/gemma-4-26b-a4b-it', displayName: 'Gemma 4 26B Vision', timeoutMs: 14_000 },
-          { modelId: '@cf/meta/llama-4-scout-17b-16e-instruct', displayName: 'Llama 4 Scout 17B Vision', timeoutMs: 12_000 },
-          { modelId: '@cf/moondream/moondream3.1-9B-A2B', displayName: 'Moondream 3.1 Vision', timeoutMs: 10_000 },
+          { modelId: '@cf/google/gemma-4-26b-a4b-it', displayName: 'Gemma 4 26B Vision', timeoutMs: 11_000 },
+          { modelId: '@cf/meta/llama-4-scout-17b-16e-instruct', displayName: 'Llama 4 Scout 17B Vision', timeoutMs: 10_000 },
+          { modelId: '@cf/moondream/moondream3.1-9B-A2B', displayName: 'Moondream 3.1 Vision', timeoutMs: 8_000 },
         ],
       })
     );
@@ -735,9 +741,9 @@ async function analyzeChartsViaSingleImageMapReduce(params: {
       inspectSingleChartWithCandidates({
         chart: chart15M,
         candidates: [
-          { modelId: '@cf/qwen/qwen3.8-27b', displayName: 'Qwen 3.8 27B Vision', timeoutMs: 14_000 },
-          { modelId: '@cf/meta/llama-4-scout-17b-16e-instruct', displayName: 'Llama 4 Scout 17B Vision', timeoutMs: 12_000 },
-          { modelId: '@cf/moondream/moondream3.1-9B-A2B', displayName: 'Moondream 3.1 Vision', timeoutMs: 10_000 },
+          { modelId: '@cf/qwen/qwen3.8-27b', displayName: 'Qwen 3.8 27B Vision', timeoutMs: 11_000 },
+          { modelId: '@cf/meta/llama-4-scout-17b-16e-instruct', displayName: 'Llama 4 Scout 17B Vision', timeoutMs: 10_000 },
+          { modelId: '@cf/moondream/moondream3.1-9B-A2B', displayName: 'Moondream 3.1 Vision', timeoutMs: 8_000 },
         ],
       })
     );
@@ -747,9 +753,9 @@ async function analyzeChartsViaSingleImageMapReduce(params: {
       inspectSingleChartWithCandidates({
         chart: chart5M,
         candidates: [
-          { modelId: '@cf/meta/llama-4-scout-17b-16e-instruct', displayName: 'Llama 4 Scout 17B Vision', timeoutMs: 12_000 },
-          { modelId: '@cf/moondream/moondream3.1-9B-A2B', displayName: 'Moondream 3.1 Vision', timeoutMs: 10_000 },
-          { modelId: '@cf/google/gemma-4-26b-a4b-it', displayName: 'Gemma 4 26B Vision', timeoutMs: 14_000 },
+          { modelId: '@cf/meta/llama-4-scout-17b-16e-instruct', displayName: 'Llama 4 Scout 17B Vision', timeoutMs: 10_000 },
+          { modelId: '@cf/moondream/moondream3.1-9B-A2B', displayName: 'Moondream 3.1 Vision', timeoutMs: 8_000 },
+          { modelId: '@cf/google/gemma-4-26b-a4b-it', displayName: 'Gemma 4 26B Vision', timeoutMs: 11_000 },
         ],
       })
     );
@@ -775,37 +781,33 @@ async function analyzeChartsViaSingleImageMapReduce(params: {
     .join('\n\n');
 
   const compactSynthSystem =
-    'You are Aurum AI, an institutional XAUUSD Smart Money Concepts analyst. Synthesize the extracted 1H, 15M, and 5M chart readings into a single valid JSON object matching the schema. Return BUY or SELL when a readable directional edge with RR >= 1.5 exists (BUY: SL < entry < TP1 <= TP2 <= TP3; SELL: SL > entry > TP1 >= TP2 >= TP3), or NO TRADE if unreadable/choppy. Keep each text field concise (1-2 sentences). Output ONLY JSON.';
+    'You are Aurum AI, an institutional XAUUSD Smart Money Concepts analyst. Synthesize the extracted 1H, 15M, and 5M chart readings into a single valid JSON object matching the schema. Return BUY or SELL when a readable directional edge with RR >= 1.5 exists (BUY: SL < entry < TP1 <= TP2 <= TP3; SELL: SL > entry > TP1 >= TP2 >= TP3), or NO TRADE if unreadable/choppy. Use exact price numbers extracted from the chart readings. Keep each text field crisp (1-2 sentences). Output ONLY strict valid JSON.';
 
   const compactUserContext = params.userPrompt.slice(0, 1800);
-
-  const synthModels: Array<{ modelId: string; timeoutMs: number; preferStream: boolean }> = [
-    { modelId: '@cf/meta/llama-3.3-70b-instruct-fp8-fast', timeoutMs: 16_000, preferStream: true },
-    { modelId: '@cf/meta/llama-3.1-8b-instruct-fast', timeoutMs: 12_000, preferStream: false },
-    { modelId: '@cf/zai-org/glm-4.7-flash', timeoutMs: 14_000, preferStream: false },
-    { modelId: '@cf/qwen/qwen2.5-coder-32b-instruct', timeoutMs: 14_000, preferStream: false },
-  ];
-
-  let lastSynthErr = '';
-  for (const synth of synthModels) {
-    try {
-      const rawJson = await runCloudflareModelText({
-        modelId: synth.modelId,
-        messages: [
-          { role: 'system', content: compactSynthSystem },
-          {
-            role: 'user',
-            content: `${compactUserContext}
+  const synthUserPrompt = `${compactUserContext}
 
 Verified Single-Chart Visual Extractions:
 ${visualFindingsText}
 
 Return ONLY a single valid JSON object (no markdown fences) matching:
-${REPORT_JSON_SHAPE_GUIDE}`,
-          },
+${REPORT_JSON_SHAPE_GUIDE}`;
+
+  const primarySynthModels: Array<{ modelId: string; timeoutMs: number; preferStream: boolean }> = [
+    { modelId: '@cf/meta/llama-3.3-70b-instruct-fp8-fast', timeoutMs: 11_500, preferStream: true },
+    { modelId: '@cf/meta/llama-3.1-8b-instruct-fast', timeoutMs: 8_500, preferStream: false },
+  ];
+
+  const synthErrors: string[] = [];
+  for (const synth of primarySynthModels) {
+    try {
+      const rawJson = await runCloudflareModelText({
+        modelId: synth.modelId,
+        messages: [
+          { role: 'system', content: compactSynthSystem },
+          { role: 'user', content: synthUserPrompt },
         ],
         temperature: 0.15,
-        maxTokens: 1150,
+        maxTokens: 1850,
         timeoutMs: synth.timeoutMs,
         disableThinking: true,
         preferStream: synth.preferStream,
@@ -818,11 +820,65 @@ ${REPORT_JSON_SHAPE_GUIDE}`,
         moondreamScoutNote: reading5m?.modelId.includes('moondream') ? reading5m.summary : '',
       };
     } catch (err) {
-      lastSynthErr = `${synth.modelId}: ${err instanceof Error ? err.message : String(err)}`;
+      synthErrors.push(`${synth.modelId}: ${err instanceof Error ? err.message : String(err)}`);
     }
   }
 
-  throw new Error(`Synthesis failed after visual scan (${lastSynthErr})`);
+  // Parallel backup synthesis race when both primary Cloudflare text synthesizers fail
+  const backupSynthModels: Array<{ modelId: string; timeoutMs: number }> = [
+    { modelId: '@cf/zai-org/glm-4.7-flash', timeoutMs: 10_000 },
+    { modelId: '@cf/qwen/qwen2.5-coder-32b-instruct', timeoutMs: 10_000 },
+  ];
+
+  const backupTasks: Array<Promise<{ parsedRaw: Record<string, unknown>; synthModelId: string }>> =
+    backupSynthModels.map((synth) =>
+      runCloudflareModelText({
+        modelId: synth.modelId,
+        messages: [
+          { role: 'system', content: compactSynthSystem },
+          { role: 'user', content: synthUserPrompt },
+        ],
+        temperature: 0.15,
+        maxTokens: 1850,
+        timeoutMs: synth.timeoutMs,
+        disableThinking: true,
+        preferStream: false,
+      }).then((rawJson) => ({
+        parsedRaw: extractJsonObjectFromModelText(rawJson),
+        synthModelId: synth.modelId,
+      }))
+    );
+
+  if (getFreeAiApiKeys().length > 0) {
+    backupTasks.push(
+      synthesizeReportJsonWithFreeAi({
+        systemPrompt: compactSynthSystem,
+        userPrompt: synthUserPrompt,
+        timeoutMs: 11_000,
+      }).then((parsedRaw) => ({
+        parsedRaw,
+        synthModelId: `FreeAI(${getFreeAiModelName()})`,
+      }))
+    );
+  }
+
+  try {
+    const winner = await Promise.any(backupTasks);
+    const reading5m = readings.find((r) => r.timeframe === '5M');
+    return {
+      parsedRaw: winner.parsedRaw,
+      modelId: `${readings[0].modelId} + ${winner.synthModelId}`,
+      moondreamScoutNote: reading5m?.modelId.includes('moondream') ? reading5m.summary : '',
+    };
+  } catch (aggErr) {
+    const aggReasons =
+      aggErr instanceof AggregateError
+        ? aggErr.errors.map((e) => (e instanceof Error ? e.message : String(e)))
+        : [aggErr instanceof Error ? aggErr.message : String(aggErr)];
+    synthErrors.push(...aggReasons);
+  }
+
+  throw new Error(`Synthesis failed after visual scan (${synthErrors.join(' | ')})`);
 }
 
 export async function analyzeChartsWithCloudflareVision(params: {
@@ -832,8 +888,6 @@ export async function analyzeChartsWithCloudflareVision(params: {
   onModelSuccess?: (modelId: string) => void;
   onModelError?: (modelId: string, error: string) => void;
 }): Promise<{ parsedRaw: Record<string, unknown>; modelId: string; moondreamScoutNote: string }> {
-  const chart5M = params.charts.find((c) => c.timeframe === '5M');
-
   const contentParts: Exclude<ChatMessageContent, string> = [];
   for (const chart of params.charts) {
     contentParts.push({ type: 'text', text: `Chart (${chart.timeframe}):` });
@@ -867,20 +921,17 @@ ${REPORT_JSON_SHAPE_GUIDE}`,
           { role: 'user', content: contentParts },
         ],
         temperature: 0.15,
-        maxTokens: 1200,
-        timeoutMs: 18_000,
+        maxTokens: 1850,
+        timeoutMs: 16_000,
         disableThinking: true,
         preferStream: true,
       });
       const parsedRaw = extractJsonObjectFromModelText(rawText);
-      const moondreamScoutNote = chart5M
-        ? await scoutChartWithMoondream({ chart5mDataUrl: chart5M.dataUrl })
-        : '';
       params.onModelSuccess?.(spec.modelId);
       return {
         parsedRaw,
         modelId: spec.modelId,
-        moondreamScoutNote,
+        moondreamScoutNote: '',
       };
     } catch (err) {
       const errMsg = err instanceof Error ? err.message : String(err);
@@ -889,7 +940,7 @@ ${REPORT_JSON_SHAPE_GUIDE}`,
     }
   }
 
-  // Tier 2: Parallel Single-Image Map-Reduce (1 image per specialist + Llama 3.3 70B synthesis)
+  // Tier 2: Parallel Single-Image Map-Reduce (1 image per specialist + Llama 3.3 70B / parallel backup synthesis)
   try {
     const mapReduceResult = await analyzeChartsViaSingleImageMapReduce({
       charts: params.charts,
@@ -928,6 +979,7 @@ export async function runCloudflareEntryCouncil(params: {
   analysis15M: string;
   analysis5M: string;
   newsSummary: string;
+  onVerdict?: (verdict: AiCouncilMemberVerdict) => void;
   onModelError?: (modelId: string, error: string) => void;
 }): Promise<AiCouncilMemberVerdict[]> {
   if (!hasCloudflareAiAccess()) {
@@ -1001,10 +1053,10 @@ Return ONLY valid JSON: {"stance":"APPROVE"|"CAUTION"|"REJECT","confidence":0-10
             ],
             temperature: 0.15,
             maxTokens: 600,
-            timeoutMs: 9_500,
+            timeoutMs: 7_500,
           });
           const parsed = extractJsonObjectFromModelText(raw);
-          return {
+          const verdict: AiCouncilMemberVerdict = {
             id: spec.key,
             modelId: spec.modelId,
             displayName: spec.displayName,
@@ -1018,6 +1070,8 @@ Return ONLY valid JSON: {"stance":"APPROVE"|"CAUTION"|"REJECT","confidence":0-10
             keyRisk: String(parsed.keyRisk || '').trim(),
             latencyMs: Date.now() - start,
           };
+          params.onVerdict?.(verdict);
+          return verdict;
         } catch (err) {
           params.onModelError?.(
             spec.modelId,
@@ -1058,7 +1112,7 @@ Return ONLY valid JSON: {"stance":"APPROVE"|"CAUTION"|"REJECT","confidence":0-10
             ],
             temperature: 0.1,
             maxTokens: 160,
-            timeoutMs: 7_500,
+            timeoutMs: 6_000,
             moondreamImageDataUrl: chart5M.dataUrl,
             moondreamPrompt: prompt,
           });
@@ -1109,7 +1163,7 @@ Return ONLY valid JSON: {"stance":"APPROVE"|"CAUTION"|"REJECT","confidence":55-9
                 ],
                 temperature: 0.1,
                 maxTokens: 320,
-                timeoutMs: 6_000,
+                timeoutMs: 4_500,
               });
               const evaluated = extractJsonObjectFromModelText(evalRaw);
               const evalSummary = String(evaluated.summary || '').trim();
@@ -1142,7 +1196,7 @@ Return ONLY valid JSON: {"stance":"APPROVE"|"CAUTION"|"REJECT","confidence":55-9
           }
 
           if (!summary.trim() || isDegenerateModelText(summary)) return null;
-          return {
+          const verdict: AiCouncilMemberVerdict = {
             id: moondreamSpec.key,
             modelId: moondreamSpec.modelId,
             displayName: moondreamSpec.displayName,
@@ -1156,6 +1210,8 @@ Return ONLY valid JSON: {"stance":"APPROVE"|"CAUTION"|"REJECT","confidence":55-9
             keyRisk: keyRisk.slice(0, 200),
             latencyMs: Date.now() - start,
           };
+          params.onVerdict?.(verdict);
+          return verdict;
         } catch (err) {
           params.onModelError?.(
             moondreamSpec.modelId,
@@ -1187,12 +1243,12 @@ Return ONLY valid JSON: {"stance":"APPROVE"|"CAUTION"|"REJECT","confidence":55-9
             ],
             temperature: 0.15,
             maxTokens: 700,
-            timeoutMs: 9_500,
+            timeoutMs: 7_000,
           });
           const parsed = extractJsonObjectFromModelText(raw);
           const summary = String(parsed.summary || '').trim();
           if (!summary) return null;
-          return {
+          const verdict: AiCouncilMemberVerdict = {
             id: spec.key,
             modelId: spec.modelId,
             displayName: spec.displayName,
@@ -1206,6 +1262,8 @@ Return ONLY valid JSON: {"stance":"APPROVE"|"CAUTION"|"REJECT","confidence":55-9
             keyRisk: String(parsed.keyRisk || '').trim(),
             latencyMs: Date.now() - start,
           };
+          params.onVerdict?.(verdict);
+          return verdict;
         } catch (err) {
           params.onModelError?.(
             spec.modelId,

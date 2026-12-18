@@ -2687,6 +2687,158 @@ test('FreeAI integrates into /api/analyze/gpt-status, admin live diagnostics, an
   }
 });
 
+test('Gemma 4 malformed JSON recovers on Tier 1 without falling back, and Map-Reduce races FreeAI backup synthesis when CF text models fail', async () => {
+  const { analyzeChartsWithCloudflareVision } = await import('../../server/cloudflareAiService.ts');
+  const { clearRuntimeEnvForTests, setAiBindingForTests } = await import('../../server/env.ts');
+  const { clearGptCooldownsForTests } = await import('../../server/openaiService.ts');
 
+  const originalFetch = globalThis.fetch;
+  const prevFreeAiKey = process.env.FREEAI_API_KEY;
+  const tinyPng =
+    'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO2nX4oAAAAASUVORK5CYII=';
 
+  try {
+    clearRuntimeEnvForTests();
+    clearGptCooldownsForTests();
 
+    // Case A: Tier 1 Gemma 4 emits JSON with missing comma & trailing comma -> recovers directly without Tier 2 Map-Reduce
+    let mapReduceCalled = false;
+    setAiBindingForTests({
+      async run(_model, inputs) {
+        const msgs = (inputs.messages as Array<{ content?: unknown }>) || [];
+        const userParts = Array.isArray(msgs[msgs.length - 1]?.content)
+          ? (msgs[msgs.length - 1].content as Array<{ type?: string }>)
+          : [];
+        const imageCount = userParts.filter((p) => p.type === 'image_url').length;
+        if (imageCount === 1) {
+          mapReduceCalled = true;
+        }
+        return {
+          response: `{
+            "finalDecision": "SELL",
+            "marketDirection": "Bearish "Lower High" confirmed",
+            "tradingPlan": {
+              "entryZone": "3635-3637"
+              "entryPrice": 3636,
+              "stopLoss": 3644,
+              "takeProfit1": 3620,
+              "takeProfit2": 3612,
+              "takeProfit3": 3604,
+            }
+          }`,
+        };
+      },
+    });
+
+    const tier1Result = await analyzeChartsWithCloudflareVision({
+      charts: [
+        { timeframe: '1H', mimeType: 'image/png', dataUrl: tinyPng },
+        { timeframe: '15M', mimeType: 'image/png', dataUrl: tinyPng },
+        { timeframe: '5M', mimeType: 'image/png', dataUrl: tinyPng },
+      ],
+      systemInstruction: 'Analyze XAUUSD.',
+      userPrompt: 'Return JSON.',
+    });
+    assert.equal(tier1Result.modelId, '@cf/google/gemma-4-26b-a4b-it');
+    assert.equal(tier1Result.parsedRaw.finalDecision, 'SELL');
+    assert.equal(mapReduceCalled, false);
+
+    // Case B: Tier 1 + CF 70B/8B/32B/GLM fail -> Map-Reduce races FreeAI text synthesis cleanly without sending images
+    process.env.FREEAI_API_KEY = 'fai_mapreduce_backup_key';
+    let freeAiSynthSawImage = false;
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url === 'https://www.freeai.com/api/v1/chat/completions') {
+        const bodyStr = String(init?.body || '');
+        if (bodyStr.includes('image_url')) freeAiSynthSawImage = true;
+        return new Response(
+          JSON.stringify({
+            choices: [
+              {
+                message: {
+                  content: JSON.stringify({
+                    finalDecision: 'BUY',
+                    marketDirection: 'Bullish via FreeAI backup synthesis',
+                    tradingPlan: {
+                      entryPrice: 3630,
+                      stopLoss: 3622,
+                      takeProfit1: 3646,
+                    },
+                  }),
+                },
+              },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      return new Response('Not found', { status: 404 });
+    }) as typeof fetch;
+
+    setAiBindingForTests({
+      async run(model, inputs) {
+        const msgs = (inputs.messages as Array<{ content?: unknown }>) || [];
+        const userParts = Array.isArray(msgs[msgs.length - 1]?.content)
+          ? (msgs[msgs.length - 1].content as Array<{ type?: string }>)
+          : [];
+        const imageCount = userParts.filter((p) => p.type === 'image_url').length;
+        if (imageCount > 1) throw new Error(`Cloudflare AI binding timed out (${model})`);
+        if (imageCount === 1) {
+          return { response: 'XAUUSD 1H/15M/5M bullish near 3630, SL 3622, TP1 3646.' };
+        }
+        throw new Error(`Cloudflare AI binding timed out (${model})`);
+      },
+    });
+
+    const freeAiBackupResult = await analyzeChartsWithCloudflareVision({
+      charts: [
+        { timeframe: '1H', mimeType: 'image/png', dataUrl: tinyPng },
+        { timeframe: '15M', mimeType: 'image/png', dataUrl: tinyPng },
+        { timeframe: '5M', mimeType: 'image/png', dataUrl: tinyPng },
+      ],
+      systemInstruction: 'Analyze XAUUSD.',
+      userPrompt: 'Return JSON.',
+    });
+    assert.equal(freeAiBackupResult.parsedRaw.finalDecision, 'BUY');
+    assert.match(freeAiBackupResult.modelId, /FreeAI\(auto\/coding:free\)/);
+    assert.equal(freeAiSynthSawImage, false);
+  } finally {
+    globalThis.fetch = originalFetch;
+    clearRuntimeEnvForTests();
+    clearGptCooldownsForTests();
+    if (prevFreeAiKey === undefined) delete process.env.FREEAI_API_KEY;
+    else process.env.FREEAI_API_KEY = prevFreeAiKey;
+  }
+});
+
+test('isGeminiModelUnsupported caches 404 model failures so follow-up runs skip dead models immediately', async () => {
+  const {
+    clearGeminiCooldownsForTests,
+    executeWithGeminiKeyPool,
+    isGeminiModelUnsupported,
+  } = await import('../../server/geminiPool.ts');
+
+  const prevKey = process.env.GEMINI_API_KEY;
+  try {
+    clearGeminiCooldownsForTests();
+    process.env.GEMINI_API_KEY = 'AIzaTestUnsupportedCacheKey123';
+    assert.equal(isGeminiModelUnsupported('gemini-3.5-flash-lite'), false);
+
+    await assert.rejects(
+      executeWithGeminiKeyPool(
+        async () => {
+          throw new Error('models/gemini-3.5-flash-lite is not found for API version v1beta (404)');
+        },
+        { modelScope: 'gemini-3.5-flash-lite' }
+      ),
+      /not found/
+    );
+
+    assert.equal(isGeminiModelUnsupported('gemini-3.5-flash-lite'), true);
+    assert.equal(isGeminiModelUnsupported('gemini-2.5-flash'), false);
+  } finally {
+    clearGeminiCooldownsForTests();
+    if (prevKey === undefined) delete process.env.GEMINI_API_KEY;
+    else process.env.GEMINI_API_KEY = prevKey;
+  }
+});

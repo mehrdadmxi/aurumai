@@ -8,8 +8,10 @@ import { getEnvVar } from './env.ts';
 
 const QUOTA_COOLDOWN_MS = 10 * 60 * 1000; // 10 minutes cooldown after 429 on a model
 const AUTH_COOLDOWN_MS = 10 * 60 * 1000; // 10 minutes cooldown for invalid/blocked key
+const UNSUPPORTED_MODEL_COOLDOWN_MS = 30 * 60 * 1000; // 30 minutes skip for 404/unsupported model IDs
 
 const keyCooldowns = new Map<string, { until: number; reason: string }>();
+const unsupportedModels = new Map<string, number>();
 let roundRobinCursor = 0;
 
 function cooldownSlot(modelScope: string, apiKey: string): string {
@@ -34,7 +36,23 @@ export function getGeminiApiKeys(): string[] {
 
 export function clearGeminiCooldownsForTests(): void {
   keyCooldowns.clear();
+  unsupportedModels.clear();
   roundRobinCursor = 0;
+}
+
+export function markGeminiModelUnsupported(modelScope: string): void {
+  if (!modelScope || modelScope === 'default') return;
+  unsupportedModels.set(modelScope, Date.now() + UNSUPPORTED_MODEL_COOLDOWN_MS);
+}
+
+export function isGeminiModelUnsupported(modelScope: string, now = Date.now()): boolean {
+  const until = unsupportedModels.get(modelScope);
+  if (!until) return false;
+  if (now >= until) {
+    unsupportedModels.delete(modelScope);
+    return false;
+  }
+  return true;
 }
 
 export function clearGeminiKeyCooldown(apiKey: string, modelScope?: string): void {
@@ -42,6 +60,7 @@ export function clearGeminiKeyCooldown(apiKey: string, modelScope?: string): voi
   keyCooldowns.delete(cooldownSlot('*', apiKey));
   if (modelScope) {
     keyCooldowns.delete(cooldownSlot(modelScope, apiKey));
+    unsupportedModels.delete(modelScope);
   }
 }
 
@@ -254,6 +273,9 @@ export async function executeWithGeminiKeyPool<T>(
       const action = classifyGeminiRetryAction(msg);
 
       if (action === 'fatal') {
+        if (/404|not_found|not found|is not supported|unsupported/i.test(msg)) {
+          markGeminiModelUnsupported(modelScope);
+        }
         throw err;
       }
 

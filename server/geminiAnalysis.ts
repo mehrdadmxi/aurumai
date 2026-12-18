@@ -29,6 +29,7 @@ import {
   executeWithGeminiKeyPool,
   getGeminiApiKeys,
   getGeminiPoolMaskedSummary,
+  isGeminiModelUnsupported,
 } from './geminiPool.ts';
 import {
   type BackupAiProvider,
@@ -343,11 +344,12 @@ export async function runMultiTimeframeAnalysis(params: {
     });
   }
 
-  const hasGemini = getGeminiApiKeys().length > 0;
+  const geminiKeys = getGeminiApiKeys();
+  const hasGemini = geminiKeys.length > 0;
   const hasHealthyGemini =
     hasGemini &&
     (['gemini-3.5-flash-lite', 'gemini-4-hydrogen', 'gemini-2.5-flash'] as const).some(
-      (m) => getGeminiPoolMaskedSummary(m).healthyKeys > 0
+      (m) => !isGeminiModelUnsupported(m) && getGeminiPoolMaskedSummary(m).healthyKeys > 0
     );
   const hasCloudGpt =
     getOpenAiOnlyKeys().length > 0 ||
@@ -390,11 +392,38 @@ export async function runMultiTimeframeAnalysis(params: {
       : 'Preparing 15M market structure, liquidity, and macro context...'
   );
 
-  const withTimeout = <T>(promise: Promise<T>, ms: number, fallback: T): Promise<T> =>
-    Promise.race([
-      promise,
-      new Promise<T>((resolve) => setTimeout(() => resolve(fallback), ms)),
+  const withTimeout = <T>(promise: Promise<T>, ms: number, fallback: T): Promise<T> => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    return Promise.race([
+      promise.finally(() => {
+        if (timer) clearTimeout(timer);
+      }),
+      new Promise<T>((resolve) => {
+        timer = setTimeout(() => resolve(fallback), ms);
+      }),
     ]);
+  };
+
+  const fallbackGoldData: GoldMarketData = {
+    symbol: 'XAUUSD',
+    price: null,
+    prevClose: null,
+    open: null,
+    high: null,
+    low: null,
+    change: null,
+    changePercent: null,
+    bid: null,
+    ask: null,
+    timestamp: null,
+    fetchedAt: null,
+    source: 'GoldAPI (goldapi.io)',
+    isCached: false,
+    isStale: true,
+    status: 'error',
+    error: 'Timed out waiting for live gold reference price.',
+    disclaimer: 'GoldAPI spot price is a reference market price and not the exact executable price of every broker.',
+  };
 
   const marketauxKey = getEnvVar('MARKETAUX_API_KEY')?.trim() || '';
   const newsKey = getEnvVar('NEWS_API_KEY')?.trim() || '';
@@ -421,10 +450,10 @@ export async function runMultiTimeframeAnalysis(params: {
 
   const [goldData, newsState, apifyState]: [GoldMarketData, NewsFeedState, ReturnType<typeof getApifyStatus>] =
     await Promise.all([
-      fetchGoldReferencePrice(false),
-      withTimeout(fetchMacroGoldNews('en'), 6000, fallbackNews),
+      withTimeout(fetchGoldReferencePrice(false), 3_500, fallbackGoldData),
+      withTimeout(fetchMacroGoldNews('en'), 2_800, fallbackNews),
       currentApify.configured && !currentApify.lastSyncedAt
-        ? withTimeout(runApifySupplementarySync(), 6000, currentApify)
+        ? withTimeout(runApifySupplementarySync(), 2_800, currentApify)
         : Promise.resolve(currentApify),
     ]);
 
@@ -561,6 +590,7 @@ Execution Checklist:
         }
       );
 
+    const singleKeyWithFallback = hasCloudflareAi && geminiKeys.length <= 1;
     const GEMINI_VISION_CASCADE: Array<{
       model: string;
       thinkingLevel?: ThinkingLevel;
@@ -571,27 +601,28 @@ Execution Checklist:
       {
         model: 'gemini-3.5-flash-lite',
         thinkingLevel: ThinkingLevel.MINIMAL,
-        timeoutMs: 12_000,
-        maxTotalMs: 22_000,
-        maxTransientAttempts: 3,
+        timeoutMs: hasCloudflareAi ? 9_000 : 12_000,
+        maxTotalMs: hasCloudflareAi ? 11_000 : 20_000,
+        maxTransientAttempts: singleKeyWithFallback ? 1 : 2,
       },
       {
         model: 'gemini-4-hydrogen',
         thinkingLevel: ThinkingLevel.LOW,
-        timeoutMs: 14_000,
-        maxTotalMs: 22_000,
-        maxTransientAttempts: 2,
+        timeoutMs: hasCloudflareAi ? 10_000 : 14_000,
+        maxTotalMs: hasCloudflareAi ? 12_000 : 22_000,
+        maxTransientAttempts: singleKeyWithFallback ? 1 : 2,
       },
       {
         model: 'gemini-2.5-flash',
-        timeoutMs: 15_000,
-        maxTotalMs: 22_000,
-        maxTransientAttempts: 2,
+        timeoutMs: hasCloudflareAi ? 12_000 : 15_000,
+        maxTotalMs: hasCloudflareAi ? 14_000 : 22_000,
+        maxTransientAttempts: singleKeyWithFallback ? 1 : 2,
       },
     ];
 
     let geminiFailure: unknown = null;
     let parsedFromGemini: Record<string, unknown> | null = null;
+    const GEMINI_CASCADE_DEADLINE_MS = 20_000;
 
     // Skip Gemini immediately when all keys are already blocked/quota-cooled and free Cloudflare models are ready
     if (hasHealthyGemini || (hasGemini && !hasCloudflareAi)) {
@@ -599,12 +630,30 @@ Execution Checklist:
         let response: Awaited<ReturnType<typeof runWithModel>> | null = null;
         let usedGemModel = GEMINI_VISION_CASCADE[0].model;
         let lastCascadeError: unknown = null;
+        const cascadeStartedAt = Date.now();
 
         for (const spec of GEMINI_VISION_CASCADE) {
+          if (isGeminiModelUnsupported(spec.model)) {
+            continue;
+          }
+          const cascadeElapsed = Date.now() - cascadeStartedAt;
+          if (hasCloudflareAi && cascadeElapsed >= GEMINI_CASCADE_DEADLINE_MS) {
+            break;
+          }
+          const remainingCascadeMs = hasCloudflareAi
+            ? Math.max(4_000, GEMINI_CASCADE_DEADLINE_MS - cascadeElapsed)
+            : spec.timeoutMs;
+          const modelTimeoutMs = hasCloudflareAi
+            ? Math.min(spec.timeoutMs, remainingCascadeMs)
+            : spec.timeoutMs;
+          const modelMaxTotalMs = hasCloudflareAi
+            ? Math.min(spec.maxTotalMs, remainingCascadeMs)
+            : spec.maxTotalMs;
+
           usedGemModel = spec.model;
           try {
-            response = await runWithModel(spec.model, spec.thinkingLevel, spec.timeoutMs, {
-              maxTotalMs: spec.maxTotalMs,
+            response = await runWithModel(spec.model, spec.thinkingLevel, modelTimeoutMs, {
+              maxTotalMs: modelMaxTotalMs,
               maxTransientAttempts: spec.maxTransientAttempts,
             });
             break;
@@ -639,7 +688,7 @@ Execution Checklist:
         if (!jsonText) {
           throw new Error('Gemini returned an empty analysis response.');
         }
-        parsedFromGemini = JSON.parse(jsonText) as Record<string, unknown>;
+        parsedFromGemini = extractJsonObjectFromModelText(jsonText);
         primaryVisionLabel = usedGemModel;
         usedGeminiPrimary = true;
         runtimeStore.recordApiSuccess('Gemini');
@@ -659,8 +708,8 @@ Execution Checklist:
         totalStages,
         'evaluating_confirmations',
         language === 'fa'
-          ? 'در حال ارزیابی تاییدیه‌های تکنیکال چارت‌ها با مدل‌های رایگان Cloudflare Vision (Gemma 4 26B / Qwen 3.8 27B / Llama 4 Scout / Moondream 3.1)...'
-          : 'Evaluating chart confirmations with free Cloudflare Vision specialists (Gemma 4 26B / Qwen 3.8 27B / Llama 4 Scout / Moondream 3.1)...'
+          ? 'در حال ارزیابی تاییدیه‌های تکنیکال چارت‌ها با مدل‌های Cloudflare Vision (Gemma 4 26B / Qwen 3.8 27B / Llama 4 Scout / Moondream 3.1)...'
+          : 'Evaluating chart confirmations with Cloudflare Vision specialists (Gemma 4 26B / Qwen 3.8 27B / Llama 4 Scout / Moondream 3.1)...'
       );
       const cfResult = await analyzeChartsWithCloudflareVision({
         charts: [
@@ -1010,6 +1059,12 @@ Return ONLY valid JSON: {"stance":"APPROVE"|"CAUTION"|"REJECT","confidence":0-10
     }
   };
 
+  const pushCouncilVerdict = (verdict: AiCouncilMemberVerdict) => {
+    if (!councilVerdicts.some((v) => v.id === verdict.id)) {
+      councilVerdicts.push(verdict);
+    }
+  };
+
   if (
     finalDecision !== 'NO TRADE' &&
     (hasCloudflareAi ||
@@ -1026,49 +1081,56 @@ Return ONLY valid JSON: {"stance":"APPROVE"|"CAUTION"|"REJECT","confidence":0-10
         : 'Entry setup found! Convening specialist Chart & Technical AI Council (Gemma 4, Qwen 3.8, Moondream 3.1, Llama 3.3 70B, GPT-OSS 20B, Qwen 2.5 32B, GLM 4.7)...'
     );
 
-    const [cfVerdicts] = await Promise.all([
-      hasCloudflareAi
-        ? runCloudflareEntryCouncil({
-            language,
-            primaryVisionModelId: primaryVisionLabel,
-            charts: [
-              { timeframe: '1H', dataUrl: toDataUrl(chart1H) },
-              { timeframe: '15M', dataUrl: toDataUrl(chart15M) },
-              { timeframe: '5M', dataUrl: toDataUrl(chart5M) },
-            ],
-            decision: finalDecision,
-            marketDirection: String(parsedRaw.marketDirection || ''),
-            entryPrice,
-            stopLoss,
-            takeProfit1,
-            takeProfit2,
-            takeProfit3,
-            rrRatio: validity.rrRatio,
-            goldReferencePrice: goldData.price,
-            analysis1H: `${String(a1h.mainTrend || '')} | ${String(a1h.marketStructure || '')}`,
-            analysis15M: `${String(a15m.marketStructure || '')} | ${String(a15m.bosChochMss || '')}`,
-            analysis5M: `${String(a5m.entryConfirmation || '')} | ${String(a5m.candlestickConfirmation || '')}`,
-            newsSummary:
-              newsState.items.length > 0
-                ? newsState.items
-                    .slice(0, 3)
-                    .map((n) => `${n.headline} (${n.goldImpact})`)
-                    .join(' | ')
-                : 'Unavailable',
-            onModelError: (modelId, message) => {
-              runtimeStore.recordApiError('CloudflareAI', `${modelId}: ${message}`, 'error');
-            },
-          })
-        : Promise.resolve([]),
-      runCloudGptCouncilMember(),
-      runFreeAiCouncilMember(),
-      runGeminiCouncilAuditor(),
-    ]);
-
-    if (cfVerdicts.length > 0) {
-      runtimeStore.recordApiSuccess('CloudflareAI');
-      councilVerdicts.push(...cfVerdicts);
-    }
+    let cfRecordedSuccess = false;
+    await withTimeout(
+      Promise.allSettled([
+        hasCloudflareAi
+          ? runCloudflareEntryCouncil({
+              language,
+              primaryVisionModelId: primaryVisionLabel,
+              charts: [
+                { timeframe: '1H', dataUrl: toDataUrl(chart1H) },
+                { timeframe: '15M', dataUrl: toDataUrl(chart15M) },
+                { timeframe: '5M', dataUrl: toDataUrl(chart5M) },
+              ],
+              decision: finalDecision,
+              marketDirection: String(parsedRaw.marketDirection || ''),
+              entryPrice,
+              stopLoss,
+              takeProfit1,
+              takeProfit2,
+              takeProfit3,
+              rrRatio: validity.rrRatio,
+              goldReferencePrice: goldData.price,
+              analysis1H: `${String(a1h.mainTrend || '')} | ${String(a1h.marketStructure || '')}`,
+              analysis15M: `${String(a15m.marketStructure || '')} | ${String(a15m.bosChochMss || '')}`,
+              analysis5M: `${String(a5m.entryConfirmation || '')} | ${String(a5m.candlestickConfirmation || '')}`,
+              newsSummary:
+                newsState.items.length > 0
+                  ? newsState.items
+                      .slice(0, 3)
+                      .map((n) => `${n.headline} (${n.goldImpact})`)
+                      .join(' | ')
+                  : 'Unavailable',
+              onVerdict: (verdict) => {
+                if (!cfRecordedSuccess) {
+                  cfRecordedSuccess = true;
+                  runtimeStore.recordApiSuccess('CloudflareAI');
+                }
+                pushCouncilVerdict(verdict);
+              },
+              onModelError: (modelId, message) => {
+                runtimeStore.recordApiError('CloudflareAI', `${modelId}: ${message}`, 'error');
+              },
+            })
+          : Promise.resolve([]),
+        runCloudGptCouncilMember(),
+        runFreeAiCouncilMember(),
+        runGeminiCouncilAuditor(),
+      ]).then(() => true),
+      9_500,
+      false
+    );
   }
 
   const aiCouncil =

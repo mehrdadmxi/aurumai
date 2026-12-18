@@ -123,3 +123,46 @@ test('synthesizeAiCouncilVerdicts computes STRONG_CONFIRM, SPLIT, and OPPOSE con
   });
   assert.equal(split.consensusLevel, 'SPLIT');
 });
+
+test('extractJsonObjectFromModelText repairs missing commas, unescaped quotes, trailing commas, and truncated JSON', () => {
+  // 1. Missing comma at line break + unescaped inner quotes + trailing comma (Gemma 4 real-world failure pattern)
+  const malformedGemmaLike = `{
+    "finalDecision": "SELL",
+    "marketDirection": "روند نزولی با الگوی "سقف پایین‌تر" در چارت",
+    "analysis1H": {
+      "mainTrend": "نزولی قوی"
+      "marketStructure": "شکست ساختار BOS زیر 3630",
+      "importantLevels": "3645 / 3620",
+      "technicalObservations": "واکنش به عرضه 1H",
+    },
+    "tradingPlan": {
+      "entryPrice": 3635.5
+      "stopLoss": 3644.0,
+      "takeProfit1": 3618.0,
+    }
+  }`;
+  const recovered1 = extractJsonObjectFromModelText(malformedGemmaLike);
+  assert.equal(recovered1.finalDecision, 'SELL');
+  assert.match(String(recovered1.marketDirection), /سقف پایین/);
+  assert.equal(
+    (recovered1.analysis1H as { marketStructure?: string }).marketStructure,
+    'شکست ساختار BOS زیر 3630'
+  );
+  assert.equal((recovered1.tradingPlan as { entryPrice?: number }).entryPrice, 3635.5);
+  assert.equal((recovered1.tradingPlan as { stopLoss?: number }).stopLoss, 3644);
+
+  // 2. Truncated output cut off mid-string near max_tokens
+  const truncated = `{
+    "finalDecision": "BUY",
+    "marketDirection": "Bullish XAUUSD",
+    "tradingPlan": {
+      "entryPrice": 3632,
+      "stopLoss": 3624,
+      "takeProfit1": 3648,
+      "plannedVsCurrentNote": "قیمت چارت در محدوده تقاضا`;
+  const recovered2 = extractJsonObjectFromModelText(truncated);
+  assert.equal(recovered2.finalDecision, 'BUY');
+  assert.equal((recovered2.tradingPlan as { entryPrice?: number }).entryPrice, 3632);
+  assert.equal((recovered2.tradingPlan as { takeProfit1?: number }).takeProfit1, 3648);
+});
+

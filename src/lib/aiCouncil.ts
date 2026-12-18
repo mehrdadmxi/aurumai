@@ -196,6 +196,243 @@ export function clampConfidence(raw: unknown, fallback = 70): number {
   return Math.max(5, Math.min(99, Math.round(normalized)));
 }
 
+function sanitizeJsonStringsAndQuotes(raw: string): string {
+  let out = '';
+  let inString = false;
+  let escaped = false;
+  let unclosedStringStartedAt = -1;
+
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw[i];
+    if (!inString) {
+      if (ch === '"') {
+        inString = true;
+        unclosedStringStartedAt = out.length;
+      }
+      out += ch;
+      continue;
+    }
+
+    if (escaped) {
+      escaped = false;
+      out += ch;
+      continue;
+    }
+
+    if (ch === '\\') {
+      escaped = true;
+      out += ch;
+      continue;
+    }
+
+    if (ch === '\n') {
+      out += '\\n';
+      continue;
+    }
+    if (ch === '\r') {
+      out += '\\r';
+      continue;
+    }
+    if (ch === '\t') {
+      out += '\\t';
+      continue;
+    }
+
+    if (ch === '"') {
+      // Determine whether this quote closes the JSON string or is an unescaped inner quote
+      let j = i + 1;
+      let sawNewline = false;
+      while (j < raw.length && /[ \t\r\n]/.test(raw[j])) {
+        if (raw[j] === '\n' || raw[j] === '\r') sawNewline = true;
+        j++;
+      }
+      const nextCh = j < raw.length ? raw[j] : '';
+      const looksLikeNextPropertyKey =
+        sawNewline &&
+        nextCh === '"' &&
+        /^"[^"\n\\]{1,80}"\s*:/.test(raw.slice(j, j + 120));
+
+      if (
+        j >= raw.length ||
+        nextCh === ':' ||
+        nextCh === ',' ||
+        nextCh === '}' ||
+        nextCh === ']' ||
+        looksLikeNextPropertyKey
+      ) {
+        inString = false;
+        unclosedStringStartedAt = -1;
+        out += '"';
+      } else {
+        out += '\\"';
+      }
+      continue;
+    }
+
+    out += ch;
+  }
+
+  if (inString && unclosedStringStartedAt >= 0) {
+    if (out.endsWith('\\')) {
+      out = out.slice(0, -1);
+    }
+    out += '"';
+  }
+  return out;
+}
+
+export function repairMalformedJsonText(raw: string): string {
+  const s = sanitizeJsonStringsAndQuotes(raw.trim());
+  const stack: Array<'{' | '['> = [];
+  let out = '';
+  let lastToken:
+    | 'start'
+    | 'open_brace'
+    | 'open_bracket'
+    | 'close'
+    | 'colon'
+    | 'comma'
+    | 'key'
+    | 'value' = 'start';
+  let lastKeyStartOutIdx = -1;
+  let lastCommaOutIdx = -1;
+
+  let i = 0;
+  while (i < s.length) {
+    const ch = s[i];
+    if (/[ \t\r\n]/.test(ch)) {
+      out += ch;
+      i++;
+      continue;
+    }
+
+    if (ch === ',' || ch === ':') {
+      if (ch === ',') {
+        if (lastToken === 'value' || lastToken === 'close') {
+          lastCommaOutIdx = out.length;
+          out += ',';
+          lastToken = 'comma';
+        }
+      } else {
+        out += ':';
+        lastToken = 'colon';
+      }
+      i++;
+      continue;
+    }
+
+    if (ch === '}' || ch === ']') {
+      // Remove dangling incomplete key if object ended right after a key without ':'
+      if (lastToken === 'key' && lastKeyStartOutIdx >= 0) {
+        out = out.slice(0, lastKeyStartOutIdx);
+        lastToken = out.trimEnd().endsWith(',') ? 'comma' : 'open_brace';
+      }
+      if (lastToken === 'colon') {
+        out += 'null';
+        lastToken = 'value';
+      }
+      if (lastToken === 'comma' || out.trimEnd().endsWith(',')) {
+        const idx = out.lastIndexOf(',');
+        if (idx >= 0) {
+          out = out.slice(0, idx) + out.slice(idx + 1);
+        }
+      }
+      out += ch;
+      if (stack.length > 0) stack.pop();
+      lastToken = 'close';
+      lastKeyStartOutIdx = -1;
+      lastCommaOutIdx = -1;
+      i++;
+      continue;
+    }
+
+    // Starting a new key or value: insert missing comma if previous sibling value completed
+    if (lastToken === 'value' || lastToken === 'close') {
+      out += ',';
+      lastCommaOutIdx = out.length - 1;
+      lastToken = 'comma';
+    }
+
+    if (ch === '{' || ch === '[') {
+      out += ch;
+      stack.push(ch);
+      lastToken = ch === '{' ? 'open_brace' : 'open_bracket';
+      lastKeyStartOutIdx = -1;
+      lastCommaOutIdx = -1;
+      i++;
+      continue;
+    }
+
+    if (ch === '"') {
+      let j = i + 1;
+      let escaped = false;
+      while (j < s.length) {
+        if (escaped) {
+          escaped = false;
+        } else if (s[j] === '\\') {
+          escaped = true;
+        } else if (s[j] === '"') {
+          j++;
+          break;
+        }
+        j++;
+      }
+      const tokenStr = s.slice(i, j);
+      let k = j;
+      while (k < s.length && /[ \t\r\n]/.test(s[k])) k++;
+      const isObjectKey = stack[stack.length - 1] === '{' && s[k] === ':';
+
+      if (isObjectKey) {
+        lastKeyStartOutIdx = out.length;
+        out += tokenStr;
+        lastToken = 'key';
+      } else {
+        out += tokenStr;
+        lastToken = 'value';
+      }
+      i = j;
+      continue;
+    }
+
+    // Primitive value (number, true, false, null) or unexpected token
+    const rest = s.slice(i);
+    const primMatch = rest.match(/^(?:-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?|true|false|null)\b/);
+    if (primMatch) {
+      out += primMatch[0];
+      lastToken = 'value';
+      i += primMatch[0].length;
+      continue;
+    }
+
+    // Skip stray unexpected punctuation/characters outside strings
+    i++;
+  }
+
+  // Close any truncated trailing structure cleanly
+  if (lastToken === 'key' && lastKeyStartOutIdx >= 0) {
+    out = out.slice(0, lastKeyStartOutIdx);
+    lastToken = out.trimEnd().endsWith(',') ? 'comma' : 'open_brace';
+  }
+  if (lastToken === 'colon') {
+    out += 'null';
+    lastToken = 'value';
+  }
+  if (lastToken === 'comma' || out.trimEnd().endsWith(',')) {
+    const idx = out.lastIndexOf(',');
+    if (idx >= 0) {
+      out = out.slice(0, idx) + out.slice(idx + 1);
+    }
+  }
+  if (lastCommaOutIdx === -999) {
+    // keep variable live cleanly without unused warning
+  }
+  while (stack.length > 0) {
+    const open = stack.pop();
+    out += open === '{' ? '}' : ']';
+  }
+  return out;
+}
+
 export function extractJsonObjectFromModelText(raw: string): Record<string, unknown> {
   const withoutThoughts = raw
     .replace(/<thought>[\s\S]*?<\/thought>/gi, '')
@@ -263,11 +500,24 @@ export function extractJsonObjectFromModelText(raw: string): Record<string, unkn
 
   const firstBrace = cleaned.indexOf('{');
   const lastBrace = cleaned.lastIndexOf('}');
-  if (firstBrace >= 0 && lastBrace > firstBrace) {
-    const slice = cleaned.slice(firstBrace, lastBrace + 1);
-    const parsed = JSON.parse(slice);
-    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-      return parsed as Record<string, unknown>;
+  if (firstBrace >= 0) {
+    const slice =
+      lastBrace > firstBrace
+        ? cleaned.slice(firstBrace, lastBrace + 1)
+        : cleaned.slice(firstBrace);
+    try {
+      const parsed = JSON.parse(slice);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        return parsed as Record<string, unknown>;
+      }
+    } catch {
+      // Fall through to deterministic JSON repair for minor LLM syntax slips or truncation
+    }
+
+    const repaired = repairMalformedJsonText(cleaned.slice(firstBrace));
+    const parsedRepaired = JSON.parse(repaired);
+    if (parsedRepaired && typeof parsedRepaired === 'object' && !Array.isArray(parsedRepaired)) {
+      return parsedRepaired as Record<string, unknown>;
     }
   }
 

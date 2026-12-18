@@ -1,4 +1,5 @@
 import type { Language, NewsItem, TimeframeSlot } from '../src/types.ts';
+import { extractJsonObjectFromModelText } from '../src/lib/aiCouncil.ts';
 import {
   isExperientialLabsApiKey,
   isFreeAiApiKey,
@@ -412,20 +413,6 @@ interface ProviderCandidate {
   model: string;
 }
 
-function stripJsonFences(raw: string): string {
-  const stripped = raw
-    .replace(/^```json\s*/i, '')
-    .replace(/^```\s*/i, '')
-    .replace(/```$/i, '')
-    .trim();
-  const firstBrace = stripped.indexOf('{');
-  const lastBrace = stripped.lastIndexOf('}');
-  if (firstBrace >= 0 && lastBrace > firstBrace) {
-    return stripped.slice(firstBrace, lastBrace + 1);
-  }
-  return stripped;
-}
-
 function buildFallbackCandidates(options?: {
   requireVision?: boolean;
   includeProviders?: BackupAiProvider[];
@@ -781,9 +768,8 @@ async function callGptChatJson<T>(params: {
         }
         gptKeyCooldowns.delete(candidate.apiKey);
         params.callbacks?.onProviderSuccess?.(candidate.provider);
-        const jsonCandidate = stripJsonFences(rawContent);
         try {
-          return JSON.parse(jsonCandidate) as T;
+          return extractJsonObjectFromModelText(rawContent) as T;
         } catch {
           throw new Error(
             `${candidate.provider} API returned non-JSON response: ${rawContent.slice(0, 140)}`
@@ -964,4 +950,21 @@ export async function translateNewsWithGpt(
       headlineFa: entry.headlineFa!.trim(),
       ...(entry.summaryFa?.trim() ? { summaryFa: entry.summaryFa.trim() } : {}),
     }));
+}
+
+export async function synthesizeReportJsonWithFreeAi(params: {
+  systemPrompt: string;
+  userPrompt: string;
+  timeoutMs?: number;
+}): Promise<Record<string, unknown>> {
+  return callGptChatJson<Record<string, unknown>>({
+    messages: [
+      { role: 'system', content: params.systemPrompt },
+      { role: 'user', content: params.userPrompt },
+    ],
+    timeoutMs: params.timeoutMs ?? 12_000,
+    temperature: 0.15,
+    maxTokens: 1850,
+    includeProviders: ['FreeAI'],
+  });
 }
