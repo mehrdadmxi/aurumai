@@ -594,6 +594,10 @@ export function isExperientialLabsApiKey(key?: string): boolean {
   return Boolean(key && /^xpl_/i.test(key.trim()));
 }
 
+export function isFreeAiApiKey(key?: string): boolean {
+  return Boolean(key && /^fai_/i.test(key.trim()));
+}
+
 export function parseApiKeyPool(...sources: Array<string | undefined>): string[] {
   const PLACEHOLDER_KEYS = new Set([
     'MY_GEMINI_API_KEY',
@@ -615,6 +619,9 @@ export function parseApiKeyPool(...sources: Array<string | undefined>): string[]
     'MY_XPL_API_KEY',
     'YOUR_XPL_API_KEY',
     'XPL_API_KEY',
+    'MY_FREEAI_API_KEY',
+    'YOUR_FREEAI_API_KEY',
+    'FREEAI_API_KEY',
     'MY_MARKETAUX_API_KEY',
     'YOUR_MARKETAUX_API_KEY',
     'MARKETAUX_API_KEY',

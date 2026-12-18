@@ -32,8 +32,11 @@ import {
 } from './geminiPool.ts';
 import {
   type BackupAiProvider,
-  getGptApiKeys,
+  getExperientialLabsApiKeys,
+  getFreeAiApiKeys,
+  getGensparkApiKeys,
   getModelNameForProvider,
+  getOpenAiOnlyKeys,
   reviewAnalysisWithGpt,
 } from './openaiService.ts';
 import {
@@ -346,7 +349,11 @@ export async function runMultiTimeframeAnalysis(params: {
     (['gemini-3.5-flash-lite', 'gemini-4-hydrogen', 'gemini-2.5-flash'] as const).some(
       (m) => getGeminiPoolMaskedSummary(m).healthyKeys > 0
     );
-  const hasGpt = getGptApiKeys().length > 0;
+  const hasCloudGpt =
+    getOpenAiOnlyKeys().length > 0 ||
+    getGensparkApiKeys().length > 0 ||
+    getExperientialLabsApiKeys().length > 0;
+  const hasFreeAi = getFreeAiApiKeys().length > 0;
   const hasCloudflareAi = hasCloudflareAiAccess();
 
   if (!hasGemini && !hasCloudflareAi) {
@@ -806,7 +813,7 @@ Execution Checklist:
   const councilVerdicts: AiCouncilMemberVerdict[] = [];
 
   const runCloudGptCouncilMember = async (): Promise<void> => {
-    if (!hasGpt || finalDecision === 'NO TRADE') return;
+    if (!hasCloudGpt || finalDecision === 'NO TRADE') return;
     let reviewProvider = 'GPT' as BackupAiProvider;
     const start = Date.now();
     try {
@@ -827,6 +834,7 @@ Execution Checklist:
                 .join(' | ')
             : 'Unavailable',
         timeframeSummary: `1H: ${String(a1h.mainTrend || '')} | 15M: ${String(a15m.bosChochMss || '')} | 5M: ${String(a5m.entryConfirmation || '')}`,
+        excludeProviders: ['FreeAI'],
         callbacks: {
           onProviderSuccess: (provider) => {
             reviewProvider = provider;
@@ -863,6 +871,60 @@ Execution Checklist:
       }
     } catch {
       // GPT service participates silently inside the council only when working.
+    }
+  };
+
+  const runFreeAiCouncilMember = async (): Promise<void> => {
+    if (!hasFreeAi || finalDecision === 'NO TRADE') return;
+    const start = Date.now();
+    try {
+      const review = await reviewAnalysisWithGpt({
+        language,
+        decision: finalDecision,
+        marketDirection: String(parsedRaw.marketDirection || ''),
+        entryPrice,
+        stopLoss,
+        takeProfit1,
+        rrRatio: validity.rrRatio,
+        goldReferencePrice: goldData.price,
+        newsSummary:
+          newsState.items.length > 0
+            ? newsState.items
+                .slice(0, 3)
+                .map((n) => `${n.headline} (${n.goldImpact})`)
+                .join(' | ')
+            : 'Unavailable',
+        timeframeSummary: `1H: ${String(a1h.mainTrend || '')} | 15M: ${String(a15m.bosChochMss || '')} | 5M: ${String(a5m.entryConfirmation || '')}`,
+        includeProviders: ['FreeAI'],
+        callbacks: {
+          onProviderSuccess: (provider) => {
+            runtimeStore.recordApiSuccess(provider);
+          },
+          onProviderError: (provider, message) => {
+            runtimeStore.recordApiError(provider, message, 'error');
+          },
+        },
+      });
+
+      const freeAiModel = getModelNameForProvider('FreeAI');
+      if (review.verificationNote) {
+        councilVerdicts.push({
+          id: 'cloud-freeai',
+          modelId: freeAiModel,
+          displayName: `FreeAI (${freeAiModel})`,
+          provider: 'FreeAI',
+          role: 'cloud_auditor',
+          roleTitleFa: 'ممیز استدلال و منطق ستاپ (FreeAI)',
+          roleTitleEn: 'Setup Logic & Risk Reasoning Auditor (FreeAI)',
+          stance: review.alignmentConfirmed ? 'APPROVE' : 'CAUTION',
+          confidence: review.alignmentConfirmed ? 82 : 62,
+          summary: review.verificationNote,
+          keyRisk: review.riskAdvisory || '',
+          latencyMs: Date.now() - start,
+        });
+      }
+    } catch {
+      // FreeAI participates silently inside the Entry-Point Council only when working.
     }
   };
 
@@ -951,7 +1013,8 @@ Return ONLY valid JSON: {"stance":"APPROVE"|"CAUTION"|"REJECT","confidence":0-10
   if (
     finalDecision !== 'NO TRADE' &&
     (hasCloudflareAi ||
-      hasGpt ||
+      hasCloudGpt ||
+      hasFreeAi ||
       (!usedGeminiPrimary && getGeminiPoolMaskedSummary('gemini-3.5-flash-lite').healthyKeys > 0))
   ) {
     callbacks.onStage(
@@ -998,6 +1061,7 @@ Return ONLY valid JSON: {"stance":"APPROVE"|"CAUTION"|"REJECT","confidence":0-10
           })
         : Promise.resolve([]),
       runCloudGptCouncilMember(),
+      runFreeAiCouncilMember(),
       runGeminiCouncilAuditor(),
     ]);
 

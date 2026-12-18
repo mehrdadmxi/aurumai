@@ -24,6 +24,7 @@ import { fetchGoldReferencePrice, getSessionGoldTicks } from './server/goldApi.t
 import { fetchMacroGoldNews } from './server/newsService.ts';
 import {
   type BackupAiProvider,
+  getFreeAiPoolMaskedSummary,
   getGptApiKeys,
   getGptPoolMaskedSummary,
   getModelNameForProvider,
@@ -655,11 +656,14 @@ export async function createExpressApp(options?: { mountVite?: boolean }) {
   // Safe GPT, Gemini & Cloudflare Specialist AI Status Endpoint (no API keys exposed)
   app.get('/api/analyze/gpt-status', (_req, res) => {
     const summary = getGptPoolMaskedSummary();
+    const freeAiSummary = getFreeAiPoolMaskedSummary();
     const cfSummary = getCloudflareAiMaskedSummary();
     const geminiSummary = getGeminiPoolMaskedSummary();
     res.json({
       configured: summary.configured,
       model: summary.model,
+      freeAiConfigured: freeAiSummary.configured,
+      freeAiModel: freeAiSummary.model,
       cloudflareAiConfigured: cfSummary.configured,
       cloudflareAiMode: cfSummary.mode,
       cloudflareModelCount: cfSummary.modelCount,
@@ -705,7 +709,7 @@ export async function createExpressApp(options?: { mountVite?: boolean }) {
         alignmentConfirmed: false,
         verificationNote: '',
         riskAdvisory: '',
-        error: 'Backup AI service (OpenAI / Genspark / ExperientialLabs) is not configured in server secrets.',
+        error: 'Backup AI service (OpenAI / Genspark / ExperientialLabs / FreeAI) is not configured in server secrets.',
       });
       return;
     }

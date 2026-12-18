@@ -23,11 +23,14 @@ import {
   discoverAvailableModelAlias,
   getExperientialLabsApiKeys,
   getExperientialLabsModelName,
+  getFreeAiApiKeys,
+  getFreeAiModelName,
   getGensparkApiKeys,
   getGensparkModelName,
   getGptModelName,
   getOpenAiOnlyKeys,
   resolveExperientialLabsBaseUrl,
+  resolveFreeAiBaseUrl,
   resolveGensparkBaseUrls,
   resolveGptBaseUrl,
 } from './openaiService.ts';
@@ -52,6 +55,7 @@ function redactPossibleKey(text: string): string {
   return text
     .replace(/AIza[0-9A-Za-z_-]{16,}/g, 'AIza••••')
     .replace(/sk-[0-9A-Za-z_-]{12,}/g, 'sk-••••')
+    .replace(/fai_[0-9A-Za-z_-]{10,}/g, 'fai_••••')
     .replace(/api_token=[^&\s]+/gi, 'api_token=••••')
     .slice(0, 220);
 }
@@ -166,7 +170,9 @@ async function probeOpenAiCompatibleProvider(
       ? getOpenAiOnlyKeys()
       : provider === 'Genspark'
         ? getGensparkApiKeys()
-        : getExperientialLabsApiKeys();
+        : provider === 'FreeAI'
+          ? getFreeAiApiKeys()
+          : getExperientialLabsApiKeys();
 
   if (keys.length === 0) {
     const envName =
@@ -174,7 +180,9 @@ async function probeOpenAiCompatibleProvider(
         ? 'OPENAI_API_KEY'
         : provider === 'Genspark'
           ? 'GENSPARK_API_KEY'
-          : 'EXPERIENTIALLABS_API_KEY';
+          : provider === 'FreeAI'
+            ? 'FREEAI_API_KEY'
+            : 'EXPERIENTIALLABS_API_KEY';
     const detail = `${envName} is not configured in environment secrets.`;
     runtimeStore.recordApiError(provider, detail, 'disconnected');
     return {
@@ -192,20 +200,26 @@ async function probeOpenAiCompatibleProvider(
       ? [resolveGptBaseUrl(getEnvVar('OPENAI_BASE_URL'))]
       : provider === 'Genspark'
         ? resolveGensparkBaseUrls(getEnvVar('GENSPARK_BASE_URL'))
-        : [
-            resolveExperientialLabsBaseUrl(
-              getEnvVar('EXPERIENTIALLABS_BASE_URL') || getEnvVar('EXPLABS_BASE_URL')
-            ),
-          ];
+        : provider === 'FreeAI'
+          ? [resolveFreeAiBaseUrl(getEnvVar('FREEAI_BASE_URL'))]
+          : [
+              resolveExperientialLabsBaseUrl(
+                getEnvVar('EXPERIENTIALLABS_BASE_URL') || getEnvVar('EXPLABS_BASE_URL')
+              ),
+            ];
 
   const preferredModel =
     provider === 'GPT'
       ? getGptModelName()
       : provider === 'Genspark'
         ? getGensparkModelName()
-        : getExperientialLabsModelName();
+        : provider === 'FreeAI'
+          ? getFreeAiModelName()
+          : getExperientialLabsModelName();
 
   let lastError = `${provider} connection check failed.`;
+  const probeMaxTokens = provider === 'FreeAI' ? 250 : 5;
+  const probeTimeoutMs = provider === 'FreeAI' ? 18_000 : 6_000;
   for (const apiKey of keys) {
     for (const baseUrl of baseUrls) {
       let activeModel = preferredModel;
@@ -229,9 +243,9 @@ async function probeOpenAiCompatibleProvider(
           body: JSON.stringify({
             model: activeModel,
             messages: [{ role: 'user', content: 'OK' }],
-            max_tokens: 5,
+            max_tokens: probeMaxTokens,
           }),
-          signal: AbortSignal.timeout(6_000),
+          signal: AbortSignal.timeout(probeTimeoutMs),
         });
         if (chatRes.ok) {
           runtimeStore.recordApiSuccess(provider);
@@ -414,6 +428,7 @@ export async function runLiveApiDiagnostics(): Promise<LiveApiDiagnosticsReport>
     probeOpenAiCompatibleProvider('GPT'),
     probeOpenAiCompatibleProvider('Genspark'),
     probeOpenAiCompatibleProvider('ExperientialLabs'),
+    probeOpenAiCompatibleProvider('FreeAI'),
     probeCloudflare(),
     probeNews(),
   ]);
@@ -425,6 +440,7 @@ export async function runLiveApiDiagnostics(): Promise<LiveApiDiagnosticsReport>
         r.name === 'GPT' ||
         r.name === 'Genspark' ||
         r.name === 'ExperientialLabs' ||
+        r.name === 'FreeAI' ||
         r.name === 'CloudflareAI')
   );
 

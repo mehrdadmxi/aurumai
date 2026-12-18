@@ -12,6 +12,8 @@ export interface GptValidationStatus {
   geminiHealthyKeys?: number;
   geminiTotalKeys?: number;
   geminiStatusReason?: 'ready' | 'missing_env' | 'auth_blocked' | 'quota_cooldown' | 'transient_error';
+  freeAiConfigured?: boolean;
+  freeAiModel?: string;
 }
 
 export interface GptValidationResponse {
@@ -74,6 +76,12 @@ export async function getGptValidationStatus(): Promise<GptValidationStatus> {
         : {}),
       ...(typeof payload.geminiStatusReason === 'string'
         ? { geminiStatusReason: payload.geminiStatusReason }
+        : {}),
+      ...(typeof payload.freeAiConfigured === 'boolean'
+        ? { freeAiConfigured: payload.freeAiConfigured }
+        : {}),
+      ...(typeof payload.freeAiModel === 'string' && payload.freeAiModel.trim()
+        ? { freeAiModel: payload.freeAiModel.trim() }
         : {}),
     };
   } catch {
@@ -190,12 +198,14 @@ export function applyGptValidationToReport(
   const modelLabel = validation.model || 'gpt-4o-mini';
   let nextAiCouncil = report.aiCouncil;
   if (report.decision !== 'NO TRADE' && validation.verificationNote) {
-    const cloudProvider: 'GPT' | 'Genspark' | 'ExperientialLabs' =
+    const cloudProvider: 'GPT' | 'Genspark' | 'ExperientialLabs' | 'FreeAI' =
       providerLabel === 'Genspark'
         ? 'Genspark'
         : providerLabel === 'ExperientialLabs'
           ? 'ExperientialLabs'
-          : 'GPT';
+          : providerLabel === 'FreeAI'
+            ? 'FreeAI'
+            : 'GPT';
     const existingVerdicts = report.aiCouncil?.verdicts ?? [];
     const filteredVerdicts = existingVerdicts.filter((v) => !v.id.startsWith('cloud-gpt') && v.provider !== cloudProvider);
     const updatedVerdicts = [

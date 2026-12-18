@@ -2322,4 +2322,371 @@ test('Map-Reduce synthesis falls back to non-streaming Llama 3.1 8B Ultra-Fast w
   }
 });
 
+test('Moondream 3.1 Vision council queries in English, evaluates into clean Persian via Llama 3.1 8B, and rejects repetition loops', async () => {
+  const { isDegenerateModelText, runCloudflareEntryCouncil } = await import(
+    '../../server/cloudflareAiService.ts'
+  );
+  const { clearRuntimeEnvForTests, setAiBindingForTests } = await import('../../server/env.ts');
+
+  assert.equal(
+    isDegenerateModelText(
+      'آزمایش‌های ازدواج به روز 3665 درصد آزمایش‌های مختلف بود. نظر آزمایش‌های ازدواج از استقلال از استفاده از استفاده از استفاده است'
+    ),
+    true
+  );
+  assert.equal(
+    isDegenerateModelText('Price is near 3661 with consecutive bearish red candles pushing down below support.'),
+    false
+  );
+
+  let capturedMoondreamPrompt = '';
+  try {
+    setAiBindingForTests({
+      async run(model, inputs) {
+        if (model === '@cf/moondream/moondream3.1-9B-A2B') {
+          capturedMoondreamPrompt = String(inputs.question || '');
+          return {
+            answer:
+              'On the 5M chart price sits near 3661 with lower highs and strong bearish candles, conflicting with a BUY setup.',
+          };
+        }
+        if (model === '@cf/meta/llama-3.1-8b-instruct-fast') {
+          return {
+            response: JSON.stringify({
+              stance: 'REJECT',
+              confidence: 80,
+              summary: 'در چارت ۵ دقیقه قیمت حوالی ۳۶۶۱ با سقف‌های پایین‌تر و کندل‌های نزولی دیده می‌شود که با خرید هم‌خوانی ندارد.',
+              keyRisk: 'ادامه فشار فروش زیر محدوده ۳۶۶۱ در تایم‌فریم ۵ دقیقه.',
+            }),
+          };
+        }
+        return {
+          response: JSON.stringify({
+            stance: 'CAUTION',
+            confidence: 70,
+            summary: 'بررسی تکمیلی انجام شد.',
+            keyRisk: 'نوسان کوتاه‌مدت.',
+          }),
+        };
+      },
+    });
+
+    const tinyPng = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO2nX4oAAAAASUVORK5CYII=';
+    const verdicts = await runCloudflareEntryCouncil({
+      language: 'fa',
+      primaryVisionModelId: 'gemini-3.5-flash-lite',
+      charts: [
+        { timeframe: '1H', dataUrl: tinyPng },
+        { timeframe: '15M', dataUrl: tinyPng },
+        { timeframe: '5M', dataUrl: tinyPng },
+      ],
+      decision: 'BUY',
+      marketDirection: 'Bullish',
+      entryPrice: 3661,
+      stopLoss: 3650,
+      takeProfit1: 3683,
+      takeProfit2: 3695,
+      takeProfit3: 3705,
+      rrRatio: 2,
+      goldReferencePrice: 3669,
+      analysis1H: 'Bearish pullback',
+      analysis15M: 'Lower highs',
+      analysis5M: 'Weakness near 3661',
+      newsSummary: 'Neutral',
+    });
+
+    assert.ok(capturedMoondreamPrompt.length > 0);
+    assert.ok(!/Persian|Farsi|فارسی/.test(capturedMoondreamPrompt));
+    const mdVerdict = verdicts.find((v) => v.id === 'moondream-3.1-vision');
+    assert.ok(mdVerdict);
+    assert.equal(mdVerdict.stance, 'REJECT');
+    assert.equal(mdVerdict.confidence, 80);
+    assert.match(mdVerdict.summary, /۳۶۶۱/);
+    assert.ok(!/آزمایش|ازدواج/.test(mdVerdict.summary));
+  } finally {
+    clearRuntimeEnvForTests();
+  }
+});
+
+test('FreeAI integrates into /api/analyze/gpt-status, admin live diagnostics, and Entry-Point Council on BUY/SELL', async () => {
+  const envKeys = [
+    'GEMINI_API_KEY',
+    'OPENAI_API_KEY',
+    'GENSPARK_API_KEY',
+    'EXPERIENTIALLABS_API_KEY',
+    'FREEAI_API_KEY',
+    'FREEAI_BASE_URL',
+    'FREEAI_MODEL',
+    'CLOUDFLARE_ACCOUNT_ID',
+    'CLOUDFLARE_API_TOKEN',
+    'ADMIN_USERNAME',
+    'ADMIN_PASSWORD',
+    'ADMIN_SECRET',
+  ] as const;
+  const savedEnv = Object.fromEntries(envKeys.map((k) => [k, process.env[k]]));
+  const originalFetch = globalThis.fetch;
+  const { clearGeminiCooldownsForTests } = await import('../../server/geminiPool.ts');
+  const { clearGptCooldownsForTests } = await import('../../server/openaiService.ts');
+
+  for (const k of envKeys) delete process.env[k];
+  clearGeminiCooldownsForTests();
+  clearGptCooldownsForTests();
+
+  process.env.FREEAI_API_KEY = 'fai_test_council_key_001';
+  process.env.CLOUDFLARE_ACCOUNT_ID = 'cf-freeai-acct';
+  process.env.CLOUDFLARE_API_TOKEN = 'cf-freeai-tok';
+  process.env.ADMIN_USERNAME = 'freeai-admin';
+  process.env.ADMIN_PASSWORD = 'FreeAiAdminPassword123!';
+  process.env.ADMIN_SECRET = 'freeai-admin-secret';
+
+  const tinyPngBase64 =
+    'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO2nX4oAAAAASUVORK5CYII=';
+
+  let freeAiCouncilCalls = 0;
+  let freeAiSawImages = false;
+
+  try {
+    await withServer(async (baseUrl) => {
+      globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+        const target =
+          typeof input === 'string'
+            ? input
+            : input instanceof URL
+              ? input.toString()
+              : input.url;
+
+        if (target.startsWith('http://127.0.0.1:')) {
+          return originalFetch(input, init);
+        }
+
+        if (target === 'https://www.freeai.com/api/v1/models') {
+          return new Response(
+            JSON.stringify({ data: [{ id: 'auto/coding:free' }] }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
+
+        if (target === 'https://www.freeai.com/api/v1/chat/completions') {
+          const bodyStr = String(init?.body || '');
+          if (bodyStr.includes('image_url')) {
+            freeAiSawImages = true;
+          }
+          const parsed = JSON.parse(bodyStr) as { max_tokens?: number; messages?: Array<{ content?: string }> };
+          if (parsed.messages?.[0]?.content === 'OK') {
+            assert.ok((parsed.max_tokens ?? 0) >= 200);
+            return new Response(
+              JSON.stringify({ choices: [{ message: { content: 'OK' } }] }),
+              { status: 200, headers: { 'Content-Type': 'application/json' } }
+            );
+          }
+          freeAiCouncilCalls += 1;
+          return new Response(
+            JSON.stringify({
+              choices: [
+                {
+                  message: {
+                    content: JSON.stringify({
+                      alignmentConfirmed: true,
+                      verificationNote: 'FreeAI confirmed 1H/15M bullish continuation and 1:2 RR.',
+                      riskAdvisory: 'Watch key liquidity sweep below 2643.',
+                    }),
+                  },
+                },
+              ],
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
+
+        if (target.startsWith('https://xaus.com/api/v1/spot')) {
+          return new Response(JSON.stringify({ spot_usd_oz: 2652.0, stale: false }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+
+        if (target.startsWith('https://scanner.tradingview.com/')) {
+          return new Response(
+            JSON.stringify({ data: [{ s: 'OANDA:XAUUSD', d: [2652, 2645, 2660, 2640, 0.2, 5.0] }] }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
+
+        if (target.includes('/ai/v1/chat/completions')) {
+          const parsedBody = JSON.parse(String(init?.body || '{}')) as { model?: string };
+          if (parsedBody.model === '@cf/google/gemma-4-26b-a4b-it') {
+            return new Response(
+              JSON.stringify({
+                choices: [
+                  {
+                    message: {
+                      content: JSON.stringify({
+                        finalDecision: 'BUY',
+                        marketDirection: 'Bullish continuation',
+                        chartInspections: [
+                          {
+                            timeframeSlot: '1H',
+                            isFinancialChart: true,
+                            detectedSymbol: 'XAUUSD',
+                            isXauusdOrGold: true,
+                            detectedTimeframe: '1H',
+                            matchesSelectedSlot: true,
+                            isReadable: true,
+                            priceAxisVisible: true,
+                            timeAxisVisible: true,
+                            visibleIndicators: [],
+                            appearsIncompleteOrStale: false,
+                            extractedCurrentPrice: 2652,
+                            notes: 'Readable',
+                          },
+                        ],
+                        analysis1H: { mainTrend: 'Bullish', marketStructure: 'HH/HL', importantLevels: '2640-2675', technicalObservations: 'Clean' },
+                        analysis15M: { marketStructure: 'BOS', liquidity: 'SSL swept', bosChochMss: 'BOS 2650', fvgOrderBlocks: 'FVG 2648-2652', importantLevels: '2646 / 2668' },
+                        analysis5M: { entryConfirmation: 'Bullish engulfing', candlestickConfirmation: 'Pin bar', entryZone: '2650-2652', setupValidity: 'Valid' },
+                        tradingPlan: {
+                          entryZone: '2650-2652',
+                          entryPrice: 2651,
+                          stopLoss: 2643,
+                          takeProfit1: 2667,
+                          takeProfit2: 2675,
+                          takeProfit3: 2683,
+                          entryTimeframe: '5M',
+                          invalidationLevel: '2642',
+                          invalidationPrice: 2642,
+                          plannedVsCurrentNote: 'Aligned',
+                        },
+                        scores: {
+                          priceAction: 8,
+                          marketStructure: 8,
+                          volume: null,
+                          candlestickConfirmation: 8,
+                          multiTimeframeAlignment: 9,
+                          fundamentalContext: null,
+                          explanations: {
+                            priceAction: 'Strong',
+                            marketStructure: 'Aligned',
+                            volume: 'N/A',
+                            candlestickConfirmation: 'Engulfing',
+                            multiTimeframeAlignment: 'Aligned',
+                            fundamentalContext: 'N/A',
+                          },
+                        },
+                        fundamentalContext: { relevantEvents: 'Unavailable', newsImpact: 'N/A', usdContext: 'Neutral', riskConditions: 'Normal' },
+                        setupInvalidation: 'Close below 2643',
+                        detailedExplanation: {
+                          decisionReason: '1H/15M/5M aligned',
+                          supportingConfirmations: 'FVG + sweep',
+                          timeframeAlignment: 'Aligned',
+                          invalidationConditions: 'Below 2643',
+                          priceProximityCheck: 'Spot aligned',
+                        },
+                      }),
+                    },
+                  },
+                ],
+              }),
+              { status: 200, headers: { 'Content-Type': 'application/json' } }
+            );
+          }
+          return new Response(
+            JSON.stringify({
+              choices: [
+                {
+                  message: {
+                    content: JSON.stringify({
+                      stance: 'APPROVE',
+                      confidence: 80,
+                      summary: 'Setup confirmed.',
+                      keyRisk: 'Minor pullback.',
+                    }),
+                  },
+                },
+              ],
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
+
+        if (target.includes('/ai/run/')) {
+          return new Response(
+            JSON.stringify({ success: true, result: { answer: '5M chart looks bullish near 2651.' } }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
+
+        return new Response('Not found', { status: 404 });
+      }) as typeof fetch;
+
+      const statusRes = await originalFetch(`${baseUrl}/api/analyze/gpt-status`);
+      assert.equal(statusRes.status, 200);
+      const statusJson = (await statusRes.json()) as {
+        freeAiConfigured?: boolean;
+        freeAiModel?: string;
+      };
+      assert.equal(statusJson.freeAiConfigured, true);
+      assert.equal(statusJson.freeAiModel, 'auto/coding:free');
+
+      const loginRes = await originalFetch(`${baseUrl}/api/admin/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ username: 'freeai-admin', password: 'FreeAiAdminPassword123!' }),
+      });
+      const { token } = (await loginRes.json()) as { token: string };
+
+      const diagRes = await originalFetch(`${baseUrl}/api/admin/apis/check`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      assert.equal(diagRes.status, 200);
+      const diagJson = (await diagRes.json()) as {
+        results: Array<{ name: string; ok: boolean; detail: string }>;
+      };
+      const freeAiProbe = diagJson.results.find((r) => r.name === 'FreeAI');
+      assert.equal(freeAiProbe?.ok, true);
+      assert.match(freeAiProbe?.detail || '', /auto\/coding:free/);
+
+      const analyzeRes = await originalFetch(`${baseUrl}/api/analyze`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-client-id': 'freeai-council-test' },
+        body: JSON.stringify({
+          language: 'en',
+          charts: [
+            { timeframe: '1H', fileName: '1h.png', mimeType: 'image/png', sizeBytes: 100, base64: tinyPngBase64 },
+            { timeframe: '15M', fileName: '15m.png', mimeType: 'image/png', sizeBytes: 100, base64: tinyPngBase64 },
+            { timeframe: '5M', fileName: '5m.png', mimeType: 'image/png', sizeBytes: 100, base64: tinyPngBase64 },
+          ],
+        }),
+      });
+      assert.equal(analyzeRes.status, 200);
+      const events = (await analyzeRes.text())
+        .trim()
+        .split('\n')
+        .filter(Boolean)
+        .map((line) => JSON.parse(line) as { type: string; report?: { decision: string; aiCouncil?: { verdicts: Array<{ provider: string; modelId: string }> } } });
+
+      const complete = events.find((e) => e.type === 'complete');
+      assert.ok(complete?.report);
+      assert.equal(complete.report.decision, 'BUY');
+      assert.equal(freeAiCouncilCalls, 1);
+      assert.equal(freeAiSawImages, false);
+      assert.ok(
+        complete.report.aiCouncil?.verdicts.some(
+          (v) => v.provider === 'FreeAI' && v.modelId === 'auto/coding:free'
+        ),
+        'Expected FreeAI verdict inside aiCouncil'
+      );
+    });
+  } finally {
+    globalThis.fetch = originalFetch;
+    clearGeminiCooldownsForTests();
+    clearGptCooldownsForTests();
+    for (const k of envKeys) {
+      if (savedEnv[k] === undefined) delete process.env[k];
+      else process.env[k] = savedEnv[k];
+    }
+  }
+});
+
+
+
 

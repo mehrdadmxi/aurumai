@@ -581,6 +581,23 @@ export function AnalysisPage({ language, onAnalysisComplete }: AnalysisPageProps
                   </p>
                 </div>
               ))}
+              {gptStatus.freeAiConfigured && (
+                <div className="p-2.5 rounded-lg border border-emerald-500/25 bg-emerald-950/20 space-y-1">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs font-semibold text-[#F3E5AB] truncate">
+                      FreeAI Reasoning
+                    </span>
+                    <span dir="ltr" className="text-[10px] font-mono-num text-emerald-300 shrink-0">
+                      {gptStatus.freeAiModel || 'auto/coding:free'}
+                    </span>
+                  </div>
+                  <p className="text-[11px] text-[#9A9891] leading-snug">
+                    {language === 'fa'
+                      ? 'ممیز استدلال و منطق ستاپ (شورای همفکری)'
+                      : 'Setup Logic & Risk Auditor (Entry Council)'}
+                  </p>
+                </div>
+              )}
             </div>
           </div>
         </div>

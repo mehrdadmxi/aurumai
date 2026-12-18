@@ -590,14 +590,41 @@ export async function probeCloudflareAi(): Promise<{ ok: boolean; latencyMs: num
   }
 }
 
+export function isDegenerateModelText(raw: string): boolean {
+  const cleaned = raw.replace(/\s+/g, ' ').trim();
+  if (!cleaned || cleaned.length < 12) return true;
+
+  // Detect known Persian tokenizer hallucination/nonsense artifacts from small English VLMs
+  if (/(?:آزمایش‌های\s+(?:ازدواج|کله|استخوان)|استخوان‌های\s+ازدواج)/.test(cleaned)) {
+    return true;
+  }
+
+  // Detect token repetition loops (e.g. "از استفاده از استفاده از استفاده...")
+  const tokens = cleaned.toLowerCase().split(/\s+/).filter(Boolean);
+  if (tokens.length >= 12) {
+    const bigramCounts = new Map<string, number>();
+    for (let i = 0; i < tokens.length - 1; i++) {
+      const bg = `${tokens[i]} ${tokens[i + 1]}`;
+      const nextCount = (bigramCounts.get(bg) || 0) + 1;
+      bigramCounts.set(bg, nextCount);
+      if (nextCount >= 4) return true;
+    }
+    const uniqueRatio = new Set(tokens).size / tokens.length;
+    if (tokens.length >= 18 && uniqueRatio < 0.42) {
+      return true;
+    }
+  }
+  return false;
+}
+
 export async function scoutChartWithMoondream(params: {
   chart5mDataUrl: string;
 }): Promise<string> {
   const moondreamModel = '@cf/moondream/moondream3.1-9B-A2B';
   const prompt =
-    'Inspect this XAUUSD 5M trading chart screenshot. Read the current price region on the right price axis, note recent candle direction (bullish/bearish engulfing, rejection wicks, sweep), and list any visible indicators. Keep under 60 words.';
+    'Inspect this XAUUSD 5M trading chart screenshot. Read the current price region on the right price axis, note recent candle direction (bullish/bearish engulfing, rejection wicks, sweep), and list any visible indicators. Keep under 60 words in plain English.';
   try {
-    return await runCloudflareModelText({
+    const note = await runCloudflareModelText({
       modelId: moondreamModel,
       messages: [
         {
@@ -609,11 +636,12 @@ export async function scoutChartWithMoondream(params: {
         },
       ],
       temperature: 0.1,
-      maxTokens: 180,
+      maxTokens: 160,
       timeoutMs: 8_000,
       moondreamImageDataUrl: params.chart5mDataUrl,
       moondreamPrompt: prompt,
     });
+    return isDegenerateModelText(note) ? '' : note.trim();
   } catch {
     return '';
   }
@@ -1002,6 +1030,8 @@ Return ONLY valid JSON: {"stance":"APPROVE"|"CAUTION"|"REJECT","confidence":0-10
   }
 
   // 2. Moondream 3.1 Vision 5M Visual Pattern Scout
+  // Moondream 3.1 is an English-focused VLM: always query it in concise English, reject loops/hallucinations,
+  // then evaluate & translate its factual 5M chart observation into the requested language via Llama 3.1 8B Fast.
   const moondreamSpec = CLOUDFLARE_FREE_SPECIALIST_MODELS.find(
     (m) => m.key === 'moondream-3.1-vision'
   );
@@ -1010,11 +1040,11 @@ Return ONLY valid JSON: {"stance":"APPROVE"|"CAUTION"|"REJECT","confidence":0-10
       (async (): Promise<AiCouncilMemberVerdict | null> => {
         const start = Date.now();
         try {
-          const prompt = `Inspect this 5M XAUUSD entry chart visually for a proposed ${params.decision} near ${
+          const prompt = `Look at this 5M XAUUSD candlestick chart around price ${
             params.entryPrice ?? 'current price'
-          }. Describe visible recent candlestick pattern, price scale proximity, and whether price structure visually supports ${
-            params.decision
-          }. ${langInstruction}`;
+          }. In 2 short factual English sentences, describe: 1) visible price level on the right axis, recent candle direction, wicks, or support/resistance near ${
+            params.entryPrice ?? 'current price'
+          }; 2) whether visible 5M price action supports ${params.decision} or shows opposing pressure.`;
           const rawText = await runCloudflareModelText({
             modelId: moondreamSpec.modelId,
             messages: [
@@ -1027,7 +1057,7 @@ Return ONLY valid JSON: {"stance":"APPROVE"|"CAUTION"|"REJECT","confidence":0-10
               },
             ],
             temperature: 0.1,
-            maxTokens: 220,
+            maxTokens: 160,
             timeoutMs: 7_500,
             moondreamImageDataUrl: chart5M.dataUrl,
             moondreamPrompt: prompt,
@@ -1035,26 +1065,83 @@ Return ONLY valid JSON: {"stance":"APPROVE"|"CAUTION"|"REJECT","confidence":0-10
 
           let stance = normalizeCouncilStance('CAUTION');
           let confidence = 72;
-          let summary = rawText;
+          let summary = '';
           let keyRisk = '';
+          let parsedDirectly = false;
+
           try {
             const parsed = extractJsonObjectFromModelText(rawText);
-            stance = normalizeCouncilStance(parsed.stance);
-            confidence = clampConfidence(parsed.confidence, 74);
-            summary = String(parsed.summary || rawText).trim();
-            keyRisk = String(parsed.keyRisk || '').trim();
+            const candidateSummary = String(parsed.summary || '').trim();
+            if (candidateSummary && !isDegenerateModelText(candidateSummary)) {
+              stance = normalizeCouncilStance(parsed.stance);
+              confidence = clampConfidence(parsed.confidence, 74);
+              summary = candidateSummary;
+              keyRisk = String(parsed.keyRisk || '').trim();
+              parsedDirectly = true;
+            }
           } catch {
-            const lower = rawText.toLowerCase();
-            if (
-              (params.decision === 'BUY' && /(bullish|support|engulfing|rejection|upward)/.test(lower)) ||
-              (params.decision === 'SELL' && /(bearish|resistance|engulfing|rejection|downward)/.test(lower))
-            ) {
-              stance = 'APPROVE';
-              confidence = 75;
+            // Normal Moondream plain-text visual description path below
+          }
+
+          if (!parsedDirectly) {
+            const englishObservation = rawText.replace(/\s+/g, ' ').trim();
+            if (isDegenerateModelText(englishObservation)) {
+              return null;
+            }
+
+            try {
+              const evalRaw = await runCloudflareModelText({
+                modelId: '@cf/meta/llama-3.1-8b-instruct-fast',
+                messages: [
+                  {
+                    role: 'system',
+                    content:
+                      'You convert a 5M XAUUSD visual chart observation from Moondream 3.1 Vision into a structured Entry-Point Council verdict. Base your verdict strictly on whether the visual observation aligns with or opposes the proposed trade direction. Output ONLY valid JSON.',
+                  },
+                  {
+                    role: 'user',
+                    content: `Proposed Trade: ${params.decision} XAUUSD | Entry: ${params.entryPrice ?? 'N/A'} | SL: ${params.stopLoss ?? 'N/A'} | TP1: ${params.takeProfit1 ?? 'N/A'}
+Moondream 5M Visual Observation (English): "${englishObservation}"
+
+${langInstruction}
+Return ONLY valid JSON: {"stance":"APPROVE"|"CAUTION"|"REJECT","confidence":55-92,"summary":"<concise 1-2 sentence 5M visual summary faithfully reflecting Moondream's observation>","keyRisk":"<concise 1-sentence 5M risk note>"}`,
+                  },
+                ],
+                temperature: 0.1,
+                maxTokens: 320,
+                timeoutMs: 6_000,
+              });
+              const evaluated = extractJsonObjectFromModelText(evalRaw);
+              const evalSummary = String(evaluated.summary || '').trim();
+              if (evalSummary && !isDegenerateModelText(evalSummary)) {
+                stance = normalizeCouncilStance(evaluated.stance);
+                confidence = clampConfidence(evaluated.confidence, 72);
+                summary = evalSummary;
+                keyRisk = String(evaluated.keyRisk || '').trim();
+              }
+            } catch {
+              // Fallback only if target language is English so we never emit broken/raw text into Persian UI
+              if (params.language === 'en') {
+                const lower = englishObservation.toLowerCase();
+                if (
+                  (params.decision === 'BUY' && /(bullish|support|engulfing|upward|higher low|bounce)/.test(lower) && !/(bearish|resistance|oppos|rejects buy)/.test(lower)) ||
+                  (params.decision === 'SELL' && /(bearish|resistance|engulfing|downward|lower high|drop)/.test(lower) && !/(bullish|support|oppos|rejects sell)/.test(lower))
+                ) {
+                  stance = 'APPROVE';
+                  confidence = 75;
+                } else if (
+                  (params.decision === 'BUY' && /(bearish|resistance|breakdown|oppos|conflict)/.test(lower)) ||
+                  (params.decision === 'SELL' && /(bullish|support|breakout|oppos|conflict)/.test(lower))
+                ) {
+                  stance = 'REJECT';
+                  confidence = 70;
+                }
+                summary = englishObservation;
+              }
             }
           }
 
-          if (!summary.trim()) return null;
+          if (!summary.trim() || isDegenerateModelText(summary)) return null;
           return {
             id: moondreamSpec.key,
             modelId: moondreamSpec.modelId,
@@ -1066,7 +1153,7 @@ Return ONLY valid JSON: {"stance":"APPROVE"|"CAUTION"|"REJECT","confidence":0-10
             stance,
             confidence,
             summary: summary.slice(0, 260),
-            keyRisk,
+            keyRisk: keyRisk.slice(0, 200),
             latencyMs: Date.now() - start,
           };
         } catch (err) {

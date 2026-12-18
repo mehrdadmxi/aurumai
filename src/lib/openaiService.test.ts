@@ -475,3 +475,110 @@ test('falls back from Genspark 429 to ExperientialLabs pool and rotates multiple
     clearGptCooldownsForTests();
   }
 });
+
+test('FreeAI isolates fai_ keys, enforces reasoning max_tokens budget, and is skipped for vision chart analysis', async () => {
+  const {
+    isFreeAiApiKey,
+  } = await import('./tradingRules.ts');
+  const {
+    getFreeAiApiKeys,
+    getFreeAiModelName,
+    getFreeAiPoolMaskedSummary,
+    resolveFreeAiBaseUrl,
+  } = await import('../../server/openaiService.ts');
+
+  const envKeys = [
+    'OPENAI_API_KEY',
+    'OPENAI_API_KEYS',
+    'OPENAI_BASE_URL',
+    'FREEAI_API_KEY',
+    'FREEAI_API_KEYS',
+    'FREEAI_BASE_URL',
+    'FREEAI_MODEL',
+  ] as const;
+  const savedEnv = Object.fromEntries(envKeys.map((k) => [k, process.env[k]]));
+  const originalFetch = globalThis.fetch;
+
+  try {
+    for (const k of envKeys) delete process.env[k];
+    clearGptCooldownsForTests();
+
+    assert.equal(isFreeAiApiKey('fai_fixture_token_123'), true);
+    assert.equal(isFreeAiApiKey('sk-fixture-token-123'), false);
+    assert.equal(resolveFreeAiBaseUrl(undefined), 'https://www.freeai.com/api/v1');
+    assert.equal(getFreeAiModelName(), 'auto/coding:free');
+    assert.equal(getFreeAiPoolMaskedSummary().configured, false);
+
+    // Inline fai_ key in OPENAI_API_KEY routes automatically to FreeAI
+    process.env.OPENAI_API_KEY = 'fai_fixture_inline_abc123456';
+    assert.deepEqual(getOpenAiOnlyKeys(), []);
+    assert.deepEqual(getFreeAiApiKeys(), ['fai_fixture_inline_abc123456']);
+    assert.equal(getFreeAiPoolMaskedSummary().configured, true);
+
+    // Text-only FreeAI must NOT be called for vision chart uploads
+    await assert.rejects(
+      analyzeChartsWithGpt({
+        charts: [
+          { timeframe: '1H', mimeType: 'image/png', dataUrl: 'data:image/png;base64,AA==' },
+          { timeframe: '15M', mimeType: 'image/png', dataUrl: 'data:image/png;base64,AA==' },
+          { timeframe: '5M', mimeType: 'image/png', dataUrl: 'data:image/png;base64,AA==' },
+        ],
+        systemInstruction: 'Analyze XAUUSD',
+        userPrompt: 'Check charts',
+      }),
+      /not configured/i
+    );
+
+    const capturedBodies: Array<{ url: string; model?: string; max_tokens?: number }> = [];
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      const body = JSON.parse(String(init?.body || '{}')) as { model?: string; max_tokens?: number };
+      capturedBodies.push({ url, model: body.model, max_tokens: body.max_tokens });
+      return new Response(
+        JSON.stringify({
+          choices: [
+            {
+              message: {
+                reasoning: 'Evaluating 1H and 15M liquidity...',
+                content: JSON.stringify({
+                  alignmentConfirmed: true,
+                  verificationNote: 'ستاپ خرید با ساختار صعودی هم‌راستا است.',
+                  riskAdvisory: 'حد ضرر را رعایت کنید.',
+                }),
+              },
+            },
+          ],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }) as typeof fetch;
+
+    const review = await reviewAnalysisWithGpt({
+      language: 'fa',
+      decision: 'BUY',
+      marketDirection: 'Bullish',
+      entryPrice: 3650,
+      stopLoss: 3640,
+      takeProfit1: 3670,
+      rrRatio: 2,
+      goldReferencePrice: 3651,
+      newsSummary: 'Quiet',
+      timeframeSummary: '1H bullish | 15M BOS | 5M engulfing',
+    });
+
+    assert.equal(review.alignmentConfirmed, true);
+    assert.match(review.verificationNote, /صعودی/);
+    assert.equal(capturedBodies.length, 1);
+    assert.equal(capturedBodies[0].url, 'https://www.freeai.com/api/v1/chat/completions');
+    assert.equal(capturedBodies[0].model, 'auto/coding:free');
+    assert.ok((capturedBodies[0].max_tokens ?? 0) >= 750);
+  } finally {
+    globalThis.fetch = originalFetch;
+    for (const k of envKeys) {
+      if (savedEnv[k] === undefined) delete process.env[k];
+      else process.env[k] = savedEnv[k];
+    }
+    clearGptCooldownsForTests();
+  }
+});
+

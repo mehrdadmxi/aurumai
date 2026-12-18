@@ -187,7 +187,7 @@ export interface AiCouncilMemberVerdict {
   id: string;
   modelId: string;
   displayName: string;
-  provider: 'CloudflareAI' | 'Gemini' | 'GPT' | 'Genspark' | 'ExperientialLabs';
+  provider: 'CloudflareAI' | 'Gemini' | 'GPT' | 'Genspark' | 'ExperientialLabs' | 'FreeAI';
   role: AiCouncilSpecialistRole;
   roleTitleFa: string;
   roleTitleEn: string;
@@ -307,6 +307,7 @@ export interface ApiHealthSummary {
     | 'GPT'
     | 'Genspark'
     | 'ExperientialLabs'
+    | 'FreeAI'
     | 'CloudflareAI'
     | 'NewsAPI';
   configured: boolean;

@@ -1,6 +1,7 @@
 import type { Language, NewsItem, TimeframeSlot } from '../src/types.ts';
 import {
   isExperientialLabsApiKey,
+  isFreeAiApiKey,
   isGensparkApiKey,
   maskSecret,
   parseApiKeyPool,
@@ -19,10 +20,13 @@ const DEFAULT_GENSPARK_MODEL = 'gpt-4o';
 const DEFAULT_EXPERIENTIALLABS_BASE_URL = 'https://api.experientiallabs.ai/v1';
 const DEFAULT_EXPERIENTIALLABS_MODEL = 'gpt-4o';
 
+const DEFAULT_FREEAI_BASE_URL = 'https://www.freeai.com/api/v1';
+const DEFAULT_FREEAI_MODEL = 'auto/coding:free';
+
 const AUTH_COOLDOWN_MS = 10 * 60 * 1000;
 const QUOTA_COOLDOWN_MS = 5 * 60 * 1000;
 
-export type BackupAiProvider = 'GPT' | 'Genspark' | 'ExperientialLabs';
+export type BackupAiProvider = 'GPT' | 'Genspark' | 'ExperientialLabs' | 'FreeAI';
 
 export interface ProviderLifecycleCallbacks {
   onProviderSuccess?: (provider: BackupAiProvider) => void;
@@ -109,12 +113,18 @@ export function resolveExperientialLabsBaseUrl(raw?: string): string {
   return resolveProviderBaseUrl(raw, DEFAULT_EXPERIENTIALLABS_BASE_URL);
 }
 
+export function resolveFreeAiBaseUrl(raw?: string): string {
+  return resolveProviderBaseUrl(raw, DEFAULT_FREEAI_BASE_URL);
+}
+
 export function getOpenAiOnlyKeys(): string[] {
   const allOpenAiEnv = parseApiKeyPool(getEnvVar('OPENAI_API_KEY'), getEnvVar('OPENAI_API_KEYS'));
   const customBase = Boolean((getEnvVar('OPENAI_BASE_URL') || '').trim());
   return customBase
     ? allOpenAiEnv
-    : allOpenAiEnv.filter((k) => !isGensparkApiKey(k) && !isExperientialLabsApiKey(k));
+    : allOpenAiEnv.filter(
+        (k) => !isGensparkApiKey(k) && !isExperientialLabsApiKey(k) && !isFreeAiApiKey(k)
+      );
 }
 
 export function getGensparkApiKeys(): string[] {
@@ -168,6 +178,29 @@ export function getExperientialLabsApiKeys(): string[] {
   return combined;
 }
 
+export function getFreeAiApiKeys(): string[] {
+  const explicitFreeAi = parseApiKeyPool(
+    getEnvVar('FREEAI_API_KEY'),
+    getEnvVar('FREEAI_API_KEYS')
+  );
+  const customOpenAiBase = Boolean((getEnvVar('OPENAI_BASE_URL') || '').trim());
+  const openAiInlineFreeAi = customOpenAiBase
+    ? []
+    : parseApiKeyPool(getEnvVar('OPENAI_API_KEY'), getEnvVar('OPENAI_API_KEYS')).filter((k) =>
+        isFreeAiApiKey(k)
+      );
+
+  const seen = new Set<string>();
+  const combined: string[] = [];
+  for (const key of [...explicitFreeAi, ...openAiInlineFreeAi]) {
+    if (!seen.has(key)) {
+      seen.add(key);
+      combined.push(key);
+    }
+  }
+  return combined;
+}
+
 export function getGptApiKeys(): string[] {
   const seen = new Set<string>();
   const combined: string[] = [];
@@ -175,6 +208,7 @@ export function getGptApiKeys(): string[] {
     ...getOpenAiOnlyKeys(),
     ...getGensparkApiKeys(),
     ...getExperientialLabsApiKeys(),
+    ...getFreeAiApiKeys(),
   ]) {
     if (!seen.has(key)) {
       seen.add(key);
@@ -199,6 +233,8 @@ const INVALID_MODEL_PLACEHOLDERS = new Set([
   'EXPLABS',
   'EXPLABS_MODEL',
   'XPL',
+  'FREEAI',
+  'FREEAI_MODEL',
   'DEFAULT',
   'AUTO',
   'NONE',
@@ -237,9 +273,14 @@ export function getExperientialLabsModelName(): string {
   );
 }
 
+export function getFreeAiModelName(): string {
+  return normalizeConfiguredModelName(getEnvVar('FREEAI_MODEL'), DEFAULT_FREEAI_MODEL);
+}
+
 export function getModelNameForProvider(provider: BackupAiProvider): string {
   if (provider === 'Genspark') return getGensparkModelName();
   if (provider === 'ExperientialLabs') return getExperientialLabsModelName();
+  if (provider === 'FreeAI') return getFreeAiModelName();
   return getGptModelName();
 }
 
@@ -315,6 +356,14 @@ export function getExperientialLabsPoolMaskedSummary() {
   );
 }
 
+export function getFreeAiPoolMaskedSummary() {
+  return summarizeKeyPool(
+    getFreeAiApiKeys(),
+    getFreeAiModelName(),
+    resolveFreeAiBaseUrl(getEnvVar('FREEAI_BASE_URL'))
+  );
+}
+
 export function getGptPoolMaskedSummary(): {
   configured: boolean;
   totalKeys: number;
@@ -326,6 +375,7 @@ export function getGptPoolMaskedSummary(): {
   const openAiKeys = getOpenAiOnlyKeys();
   const gensparkKeys = getGensparkApiKeys();
   const xplKeys = getExperientialLabsApiKeys();
+  const freeAiKeys = getFreeAiApiKeys();
   if (openAiKeys.length > 0) {
     return getOpenAiPoolMaskedSummary();
   }
@@ -334,6 +384,9 @@ export function getGptPoolMaskedSummary(): {
   }
   if (xplKeys.length > 0) {
     return getExperientialLabsPoolMaskedSummary();
+  }
+  if (freeAiKeys.length > 0) {
+    return getFreeAiPoolMaskedSummary();
   }
   return summarizeKeyPool(
     [],
@@ -373,7 +426,11 @@ function stripJsonFences(raw: string): string {
   return stripped;
 }
 
-function buildFallbackCandidates(): {
+function buildFallbackCandidates(options?: {
+  requireVision?: boolean;
+  includeProviders?: BackupAiProvider[];
+  excludeProviders?: BackupAiProvider[];
+}): {
   totalConfigured: number;
   healthy: ProviderCandidate[];
 } {
@@ -386,8 +443,10 @@ function buildFallbackCandidates(): {
   const xplBaseUrl = resolveExperientialLabsBaseUrl(
     getEnvVar('EXPERIENTIALLABS_BASE_URL') || getEnvVar('EXPLABS_BASE_URL')
   );
+  const freeAiModel = getFreeAiModelName();
+  const freeAiBaseUrl = resolveFreeAiBaseUrl(getEnvVar('FREEAI_BASE_URL'));
 
-  const allCandidates: ProviderCandidate[] = [
+  const rawCandidates: ProviderCandidate[] = [
     ...getOpenAiOnlyKeys().map((apiKey) => ({
       provider: 'GPT' as const,
       apiKey,
@@ -406,7 +465,28 @@ function buildFallbackCandidates(): {
       baseUrls: [xplBaseUrl],
       model: xplModel,
     })),
+    ...(options?.requireVision
+      ? []
+      : getFreeAiApiKeys().map((apiKey) => ({
+          provider: 'FreeAI' as const,
+          apiKey,
+          baseUrls: [freeAiBaseUrl],
+          model: freeAiModel,
+        }))),
   ];
+
+  const includeSet = options?.includeProviders?.length
+    ? new Set<BackupAiProvider>(options.includeProviders)
+    : null;
+  const excludeSet = options?.excludeProviders?.length
+    ? new Set<BackupAiProvider>(options.excludeProviders)
+    : null;
+
+  const allCandidates = rawCandidates.filter((c) => {
+    if (includeSet && !includeSet.has(c.provider)) return false;
+    if (excludeSet && excludeSet.has(c.provider)) return false;
+    return true;
+  });
 
   const healthy = allCandidates.filter((c) => {
     const cd = gptKeyCooldowns.get(c.apiKey);
@@ -538,13 +618,20 @@ async function callGptChatJson<T>(params: {
   timeoutMs?: number;
   temperature?: number;
   maxTokens?: number;
+  requireVision?: boolean;
+  includeProviders?: BackupAiProvider[];
+  excludeProviders?: BackupAiProvider[];
   callbacks?: ProviderLifecycleCallbacks;
 }): Promise<T> {
-  const { totalConfigured, healthy } = buildFallbackCandidates();
+  const { totalConfigured, healthy } = buildFallbackCandidates({
+    requireVision: params.requireVision,
+    includeProviders: params.includeProviders,
+    excludeProviders: params.excludeProviders,
+  });
   if (totalConfigured === 0) {
     throw Object.assign(
       new Error(
-        'Backup AI API is not configured (missing OPENAI_API_KEY, GENSPARK_API_KEY, or EXPERIENTIALLABS_API_KEY in server secrets).'
+        'Backup AI API is not configured (missing OPENAI_API_KEY, GENSPARK_API_KEY, EXPERIENTIALLABS_API_KEY, or FREEAI_API_KEY in server secrets).'
       ),
       { code: 'GPT_NOT_CONFIGURED' }
     );
@@ -553,17 +640,26 @@ async function callGptChatJson<T>(params: {
   if (healthy.length === 0) {
     const earliest = Array.from(gptKeyCooldowns.values()).sort((a, b) => a.until - b.until)[0];
     throw new Error(
-      `Backup AI key cooldown active (${earliest?.reason || 'rate/auth limit'}). Retry after updating OPENAI_API_KEY, GENSPARK_API_KEY, or EXPERIENTIALLABS_API_KEY.`
+      `Backup AI key cooldown active (${earliest?.reason || 'rate/auth limit'}). Retry after updating OPENAI_API_KEY, GENSPARK_API_KEY, EXPERIENTIALLABS_API_KEY, or FREEAI_API_KEY.`
     );
   }
 
-  const timeoutMs = params.timeoutMs ?? 20_000;
+  const baseTimeoutMs = params.timeoutMs ?? 20_000;
   const temperature = params.temperature ?? 0.2;
   let lastError: unknown;
   const providerErrors: string[] = [];
 
   for (const candidate of healthy) {
     let providerFailed = false;
+    // FreeAI reasoning models (e.g. nemotron-3.5-lightning-free) spend initial tokens on reasoning
+    // before emitting message.content, so ensure generous max_tokens & timeout budgets.
+    const effectiveMaxTokens =
+      candidate.provider === 'FreeAI'
+        ? Math.max(params.maxTokens ?? 750, 750)
+        : params.maxTokens;
+    const timeoutMs =
+      candidate.provider === 'FreeAI' ? Math.max(baseTimeoutMs, 18_000) : baseTimeoutMs;
+
     for (const baseUrl of candidate.baseUrls) {
       const endpoint = `${baseUrl}/chat/completions`;
       const cachedDiscovery = discoveredModelCache.get(`${baseUrl}::${candidate.apiKey}`);
@@ -581,7 +677,7 @@ async function callGptChatJson<T>(params: {
           model: activeModel,
           messages: params.messages,
           temperature,
-          maxTokens: params.maxTokens,
+          maxTokens: effectiveMaxTokens,
           timeoutMs,
           useResponseFormat,
         });
@@ -601,7 +697,7 @@ async function callGptChatJson<T>(params: {
               model: activeModel,
               messages: params.messages,
               temperature,
-              maxTokens: params.maxTokens,
+              maxTokens: effectiveMaxTokens,
               timeoutMs,
               useResponseFormat,
             });
@@ -630,7 +726,7 @@ async function callGptChatJson<T>(params: {
                 model: activeModel,
                 messages: params.messages,
                 temperature,
-                maxTokens: params.maxTokens,
+                maxTokens: effectiveMaxTokens,
                 timeoutMs,
                 useResponseFormat,
               });
@@ -669,20 +765,28 @@ async function callGptChatJson<T>(params: {
         }
 
         const payload = (await res.json()) as {
-          choices?: Array<{ message?: { content?: string | null } }>;
+          choices?: Array<{ message?: { content?: string | null; reasoning?: string | null } }>;
         };
-        const content = payload.choices?.[0]?.message?.content;
-        if (!content || typeof content !== 'string') {
+        const msgObj = payload.choices?.[0]?.message;
+        const rawContent =
+          typeof msgObj?.content === 'string' && msgObj.content.trim()
+            ? msgObj.content
+            : typeof msgObj?.reasoning === 'string' &&
+                msgObj.reasoning.includes('{') &&
+                msgObj.reasoning.includes('}')
+              ? msgObj.reasoning
+              : '';
+        if (!rawContent) {
           throw new Error(`${candidate.provider} API returned empty message content.`);
         }
         gptKeyCooldowns.delete(candidate.apiKey);
         params.callbacks?.onProviderSuccess?.(candidate.provider);
-        const jsonCandidate = stripJsonFences(content);
+        const jsonCandidate = stripJsonFences(rawContent);
         try {
           return JSON.parse(jsonCandidate) as T;
         } catch {
           throw new Error(
-            `${candidate.provider} API returned non-JSON response: ${content.slice(0, 140)}`
+            `${candidate.provider} API returned non-JSON response: ${rawContent.slice(0, 140)}`
           );
         }
       } catch (err) {
@@ -751,6 +855,7 @@ Return a single valid JSON object matching this exact top-level structure:
     timeoutMs: 30_000,
     temperature: 0.15,
     maxTokens: 2600,
+    requireVision: true,
     callbacks: params.callbacks,
   });
 }
@@ -766,6 +871,8 @@ export async function reviewAnalysisWithGpt(params: {
   goldReferencePrice: number | null;
   newsSummary: string;
   timeframeSummary: string;
+  includeProviders?: BackupAiProvider[];
+  excludeProviders?: BackupAiProvider[];
   callbacks?: ProviderLifecycleCallbacks;
 }): Promise<{
   alignmentConfirmed: boolean;
@@ -803,6 +910,8 @@ Trade Plan to Cross-Check:
     timeoutMs: 9_000,
     temperature: 0.2,
     maxTokens: 450,
+    includeProviders: params.includeProviders,
+    excludeProviders: params.excludeProviders,
     callbacks: params.callbacks,
   });
 

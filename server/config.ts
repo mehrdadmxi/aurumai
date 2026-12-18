@@ -10,6 +10,7 @@ import { getEnvVar } from './env.ts';
 import { getGeminiPoolMaskedSummary } from './geminiPool.ts';
 import {
   getExperientialLabsPoolMaskedSummary,
+  getFreeAiPoolMaskedSummary,
   getGensparkPoolMaskedSummary,
   getOpenAiPoolMaskedSummary,
 } from './openaiService.ts';
@@ -64,7 +65,15 @@ class RuntimeStore {
   xauusdSources: ApifySourceEntry[] = [...DEFAULT_XAUUSD_SOURCES];
 
   telemetry: Record<
-    'GoldAPI' | 'Apify' | 'Gemini' | 'GPT' | 'Genspark' | 'ExperientialLabs' | 'CloudflareAI' | 'NewsAPI',
+    | 'GoldAPI'
+    | 'Apify'
+    | 'Gemini'
+    | 'GPT'
+    | 'Genspark'
+    | 'ExperientialLabs'
+    | 'FreeAI'
+    | 'CloudflareAI'
+    | 'NewsAPI',
     ApiTelemetryEntry
   > = {
     GoldAPI: {
@@ -109,6 +118,13 @@ class RuntimeStore {
         ? null
         : 'EXPERIENTIALLABS_API_KEY is not configured in environment secrets.',
     },
+    FreeAI: {
+      status: getFreeAiPoolMaskedSummary().configured ? 'connected' : 'disconnected',
+      lastSuccessfulRequest: null,
+      lastError: getFreeAiPoolMaskedSummary().configured
+        ? null
+        : 'FREEAI_API_KEY is not configured in environment secrets.',
+    },
     CloudflareAI: {
       status: getCloudflareAiMaskedSummary().configured ? 'connected' : 'disconnected',
       lastSuccessfulRequest: null,
@@ -129,7 +145,16 @@ class RuntimeStore {
   dailyUsageByClient: Map<string, { date: string; count: number }> = new Map();
 
   recordApiSuccess(
-    name: 'GoldAPI' | 'Apify' | 'Gemini' | 'GPT' | 'Genspark' | 'ExperientialLabs' | 'CloudflareAI' | 'NewsAPI'
+    name:
+      | 'GoldAPI'
+      | 'Apify'
+      | 'Gemini'
+      | 'GPT'
+      | 'Genspark'
+      | 'ExperientialLabs'
+      | 'FreeAI'
+      | 'CloudflareAI'
+      | 'NewsAPI'
   ) {
     this.telemetry[name] = {
       status: 'connected',
@@ -139,7 +164,16 @@ class RuntimeStore {
   }
 
   recordApiError(
-    name: 'GoldAPI' | 'Apify' | 'Gemini' | 'GPT' | 'Genspark' | 'ExperientialLabs' | 'CloudflareAI' | 'NewsAPI',
+    name:
+      | 'GoldAPI'
+      | 'Apify'
+      | 'Gemini'
+      | 'GPT'
+      | 'Genspark'
+      | 'ExperientialLabs'
+      | 'FreeAI'
+      | 'CloudflareAI'
+      | 'NewsAPI',
     error: string,
     status: ApiConnectionStatus = 'error'
   ) {
@@ -181,6 +215,7 @@ class RuntimeStore {
     const openAiSummary = getOpenAiPoolMaskedSummary();
     const gensparkSummary = getGensparkPoolMaskedSummary();
     const xplSummary = getExperientialLabsPoolMaskedSummary();
+    const freeAiSummary = getFreeAiPoolMaskedSummary();
     const cfSummary = getCloudflareAiMaskedSummary();
     const keyMap: Record<'GoldAPI' | 'Apify' | 'NewsAPI', string> = {
       GoldAPI: readConfiguredSecret(getEnvVar('GOLDAPI_API_KEY')) || 'XAUS_SPOT_LIVE',
@@ -189,7 +224,17 @@ class RuntimeStore {
     };
 
     return (
-      ['GoldAPI', 'Apify', 'Gemini', 'GPT', 'Genspark', 'ExperientialLabs', 'CloudflareAI', 'NewsAPI'] as const
+      [
+        'GoldAPI',
+        'Apify',
+        'Gemini',
+        'GPT',
+        'Genspark',
+        'ExperientialLabs',
+        'FreeAI',
+        'CloudflareAI',
+        'NewsAPI',
+      ] as const
     ).map((name) => {
       const t = this.telemetry[name];
       if (name === 'CloudflareAI') {
@@ -260,6 +305,24 @@ class RuntimeStore {
               ? null
               : t.lastError
             : t.lastError || 'ExperientialLabs secret is not configured.',
+        };
+      }
+      if (name === 'FreeAI') {
+        return {
+          name,
+          configured: freeAiSummary.configured,
+          maskedKey: freeAiSummary.maskedDisplay,
+          status: freeAiSummary.configured
+            ? t.status === 'disconnected'
+              ? 'connected'
+              : t.status
+            : 'disconnected',
+          lastSuccessfulRequest: t.lastSuccessfulRequest,
+          lastError: freeAiSummary.configured
+            ? t.lastError === 'FREEAI_API_KEY is not configured in environment secrets.'
+              ? null
+              : t.lastError
+            : t.lastError || 'FreeAI secret is not configured.',
         };
       }
       const secret = keyMap[name];
